@@ -157,3 +157,25 @@ static_big_file_streams :: proc(t: ^testing.T) {
 	testing.expect(t, ok, "big file content corrupted")
 	testing.expectf(t, strings.has_suffix(body[BIG_SIZE:], "hello file"), "second response: %q", body[BIG_SIZE:][:min(200, len(body) - BIG_SIZE)])
 }
+
+@(test)
+static_file_preserves_content_type :: proc(t: ^testing.T) {
+	static_setup()
+	h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+		path, _ := filepath.join({static_root, "www", "a.txt"}, context.temp_allocator)
+		http.headers_set(&res.headers, "Content-Type", "application/x-custom")
+		if req.url.path == "/override" {
+			http.respond_file(res, path, http.Mime_Type.Json)
+		} else {
+			http.respond_file(res, path)
+		}
+	})
+	ts := server_start(t, h)
+	defer server_stop(ts)
+
+	resp := roundtrip(ts, "GET /keep HTTP/1.1\r\nHost: x\r\n\r\n")
+	testing.expectf(t, status_of(resp) == 200 && strings.contains(resp, "content-type: application/x-custom"), "got %q", resp)
+
+	resp = roundtrip(ts, "GET /override HTTP/1.1\r\nHost: x\r\n\r\n")
+	testing.expectf(t, status_of(resp) == 200 && strings.contains(resp, "content-type: application/json"), "got %q", resp)
+}

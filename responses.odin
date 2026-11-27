@@ -31,7 +31,8 @@ Sends the content of the file at the given path as the response.
 The file is streamed with the platform's zero-copy `sendfile` where available (emulated otherwise),
 nothing is buffered in memory. Single byte ranges (`Range: bytes=a-b`) are supported (206/416).
 
-The content type is taken from the path, optionally overwritten using the parameter.
+The content type is taken from the path unless `content_type` is passed or a `Content-Type` header
+is already set on the response.
 
 If the file doesn't exist, or isn't a regular file (directory, pipe, device...), a 404 is sent.
 */
@@ -46,8 +47,10 @@ respond_file :: proc(r: ^Response, path: string, content_type: Maybe(Mime_Type) 
 		return
 	}
 
-	mime := content_type.? or_else mime_from_extension(path)
-	headers_set_content_type(&r.headers, mime_to_content_type(mime))
+	if !headers_has_unsafe(r.headers, "content-type") || content_type != nil {
+		mime := content_type.? or_else mime_from_extension(path)
+		headers_set_content_type(&r.headers, mime_to_content_type(mime))
+	}
 
 	nbio.open_poly(path, r, on_open)
 
@@ -190,8 +193,6 @@ dir_resolve :: proc(base, target, request: string, allocator := context.temp_all
 
 // Sets the response to one that returns the JSON representation of the given value.
 respond_json :: proc(r: ^Response, v: any, status: Status = .OK, opt: json.Marshal_Options = {}, loc := #caller_location) -> (err: json.Marshal_Error) {
-	opt := opt
-
 	r.status = status
 	headers_set_content_type(&r.headers, mime_to_content_type(Mime_Type.Json))
 
@@ -203,7 +204,7 @@ respond_json :: proc(r: ^Response, v: any, status: Status = .OK, opt: json.Marsh
 	// Ends the body and sends the response.
 	defer io.close(rw.w)
 
-	if err = json.marshal_to_writer(rw.w, v, &opt); err != nil {
+	if err = json.marshal_to_writer(rw.w, v, opt); err != nil {
 		headers_set_close(&r.headers)
 		response_status(r, .Internal_Server_Error)
 	}
