@@ -1,6 +1,7 @@
 #+private
 package client
 
+import "core:bytes"
 import "core:log"
 import "core:mem"
 import "core:mem/virtual"
@@ -69,54 +70,63 @@ Conn :: struct {
 	stream_user: rawptr,
 
 	// The request body comes from here (`read` is nil otherwise), through `src_buf`.
-	source:      Body_Source,
-	src_buf:     []byte,
-	src_sent:    int,
+	source:          Body_Source,
+	src_buf:         []byte,
+	src_sent:        int,
 	// The last part is being sent.
-	src_done:    bool,
+	src_done:        bool,
+
+	// Current target (stored in `res_arena`) and redirect tracking (stored in `req_arena`).
+	cur_target:      Target,
+	auto_decompress: bool,
+	suppress_stream: bool,
+	redirects:       int,
+	req_arena:       ^virtual.Arena,
+	orig_headers:    [dynamic][2]string,
+	orig_cookies:    [dynamic]http.Cookie,
+	orig_body:       []byte,
+	orig_ca_file:    string,
 }
 
 
 start :: proc(req: ^Request, url: string, opts: Opts, user_data: rawptr, cb: Callback, allocator: mem.Allocator, stream := Stream{}, stream_user: rawptr = nil) -> Error {
 	if nbio.current_thread_event_loop() == nil { return .No_Event_Loop }
 	t := parse_url(url, context.temp_allocator) or_return
-	request := format_request(req, t, !opts.disable_keep_alive, allocator) or_return
+	auto_dec := should_auto_decompress(req, opts)
+	request := format_request(req, t, !opts.disable_keep_alive, allocator, auto_dec) or_return
 
 	c := new(Conn, allocator)
-	c.opts      = opts
-	c.deadline  = time.time_add(nbio.now(), opts.timeout)
-	c.request   = request
-	c.method    = req.method
-	c.tls       = t.tls
-	c.tls_is_ip = t.is_ip
-	c.port      = t.port
-	c.cb        = cb
-	c.user_data = user_data
-	c.allocator = allocator
-	c.stream      = stream
-	c.stream_user = stream_user
-	c.source      = req.source
+	c.opts            = opts
+	c.deadline        = time.time_add(nbio.now(), opts.timeout)
+	c.request         = request
+	c.method          = req.method
+	c.tls             = t.tls
+	c.tls_is_ip       = t.is_ip
+	c.port            = t.port
+	c.cb              = cb
+	c.user_data       = user_data
+	c.allocator       = allocator
+	c.stream          = stream
+	c.stream_user     = stream_user
+	c.source          = req.source
+	c.auto_decompress = auto_dec
 	// While the body is sent, `stall_timeout` bounds each write (see `Body_Source`).
 	if c.source.read != nil && c.opts.stall_timeout <= 0 { c.opts.stall_timeout = 60 * time.Second }
 	c.buf.allocator = allocator
 	c.out.allocator = allocator
 
-	c.res_arena = new(virtual.Arena, allocator)
-	if virtual.arena_init_growing(c.res_arena) != nil {
-		free(c.res_arena, allocator)
-		delete(c.request, allocator)
-		free(c, allocator)
-		return .Network_Error
+	// Snapshot the request so redirect hops can rebuild it even after the caller destroys `req`.
+	if opts.max_redirects >= 0 {
+		if !snapshot_request(c, req, opts.tls_ca_file) {
+			delete(c.request, allocator)
+			free(c, allocator)
+			return .Network_Error
+		}
 	}
-	arena := virtual.arena_allocator(c.res_arena)
-	c.tls_host    = clone_string(t.host, arena)
-	c.tls_ca_file = clone_string(opts.tls_ca_file, arena)
-	if !opts.disable_keep_alive { c.key = origin_key(t, opts.tls_ca_file, arena) }
-	parser_init(&c.parser, opts, req.method == .Head, arena, allocator)
-	if stream.on_body != nil {
-		c.parser.on_head = on_stream_head
-		c.parser.on_body = on_stream_body
-		c.parser.user_data = c
+
+	if !init_res_state(c, t) {
+		conn_free(c)
+		return .Network_Error
 	}
 
 	// A body that can't be sent again isn't sent on a reused connection, which can turn out to be
@@ -130,6 +140,7 @@ start :: proc(req: ^Request, url: string, opts: Opts, user_data: rawptr, cb: Cal
 	}
 
 	if err := connect(c); err != nil {
+		parser_destroy(&c.parser)
 		virtual.arena_destroy(c.res_arena)
 		free(c.res_arena, allocator)
 		delete(c.parser.body)
@@ -137,6 +148,66 @@ start :: proc(req: ^Request, url: string, opts: Opts, user_data: rawptr, cb: Cal
 		return err
 	}
 	return .None
+}
+
+init_res_state :: proc(c: ^Conn, t: Target) -> bool {
+	c.res_arena = new(virtual.Arena, c.allocator)
+	if virtual.arena_init_growing(c.res_arena) != nil {
+		free(c.res_arena, c.allocator)
+		c.res_arena = nil
+		return false
+	}
+	arena := virtual.arena_allocator(c.res_arena)
+	c.cur_target = Target{
+		tls         = t.tls,
+		host        = clone_string(t.host, arena),
+		is_ip       = t.is_ip,
+		port        = t.port,
+		host_header = clone_string(t.host_header, arena),
+		target      = clone_string(t.target, arena),
+	}
+	ca := c.orig_ca_file if c.req_arena != nil else c.opts.tls_ca_file
+	c.tls         = t.tls
+	c.tls_is_ip   = t.is_ip
+	c.port        = t.port
+	c.tls_host    = c.cur_target.host
+	c.tls_ca_file = clone_string(ca, arena)
+	c.key         = origin_key(c.cur_target, c.tls_ca_file, arena) if !c.opts.disable_keep_alive else ""
+	parser_init(&c.parser, c.opts, c.method == .Head, arena, c.allocator, c.auto_decompress)
+	if c.stream.on_body != nil {
+		c.parser.on_head = on_stream_head
+		c.parser.on_body = on_stream_body
+		c.parser.user_data = c
+	}
+	return true
+}
+
+snapshot_request :: proc(c: ^Conn, req: ^Request, ca_file: string) -> bool {
+	c.req_arena = new(virtual.Arena, c.allocator)
+	if virtual.arena_init_growing(c.req_arena) != nil {
+		free(c.req_arena, c.allocator)
+		c.req_arena = nil
+		return false
+	}
+	arena := virtual.arena_allocator(c.req_arena)
+	c.orig_ca_file = clone_string(ca_file, arena)
+	c.orig_headers = make([dynamic][2]string, 0, len(req.headers._kv), arena)
+	for k, v in req.headers._kv {
+		append(&c.orig_headers, [2]string{clone_string(k, arena), clone_string(v, arena)})
+	}
+	c.orig_cookies = make([dynamic]http.Cookie, 0, len(req.cookies), arena)
+	for ck in req.cookies {
+		cc := ck
+		cc.name  = clone_string(ck.name, arena)
+		cc.value = clone_string(ck.value, arena)
+		append(&c.orig_cookies, cc)
+	}
+	body_bytes := bytes.buffer_to_bytes(&req.body)
+	if len(body_bytes) > 0 {
+		c.orig_body = make([]byte, len(body_bytes), arena)
+		copy(c.orig_body, body_bytes)
+	}
+	return true
 }
 
 // Resolves the host (blocking), sets up TLS and starts connecting.
@@ -178,6 +249,10 @@ adopt :: proc(c: ^Conn, ic: Idle_Conn) {
 // Frees the request's state (not the connection's socket and TLS state, see `finish`).
 conn_free :: proc(c: ^Conn) {
 	if c.tls_ctx != nil { openssl.SSL_CTX_free(c.tls_ctx) }
+	if c.req_arena != nil {
+		virtual.arena_destroy(c.req_arena)
+		free(c.req_arena, c.allocator)
+	}
 	delete(c.cin, c.allocator)
 	delete(c.src_buf, c.allocator)
 	delete(c.out)
@@ -205,9 +280,14 @@ io_timeout :: proc(c: ^Conn) -> time.Duration {
 }
 
 // The head of a streamed response is in. From here only `stall_timeout` bounds the wait: the body
-// may keep coming for as long as it does.
+// may keep coming for as long as it does. Intermediate redirect responses are suppressed so the
+// caller only sees the final response's head and body.
 on_stream_head :: proc(p: ^Parser) -> bool {
 	c := (^Conn)(p.user_data)
+	if _, will_redirect := redirect_location(c); will_redirect {
+		c.suppress_stream = true
+		return true
+	}
 	c.deadline = time.time_add(nbio.now(), 365 * 24 * time.Hour)
 	if c.stream.on_head == nil { return true }
 	p.headers.readonly = true
@@ -216,6 +296,7 @@ on_stream_head :: proc(p: ^Parser) -> bool {
 
 on_stream_body :: proc(p: ^Parser, data: []byte) -> bool {
 	c := (^Conn)(p.user_data)
+	if c.suppress_stream { return true }
 	return c.stream.on_body(data, c.stream_user)
 }
 
@@ -595,15 +676,29 @@ on_eof :: proc(c: ^Conn) {
 	finish(c, err)
 }
 
-// Delivers the response or the error. The connection goes back to the pool when it can be reused.
+// Delivers the response or the error. Follows redirects when configured; otherwise the connection
+// goes back to the pool when it can be reused.
 finish :: proc(c: ^Conn, err: Error) {
 	if err != nil && should_retry(c, err) {
 		retry(c)
 		return
 	}
 
-	res: Response
+	if err == nil {
+		if loc, ok := redirect_location(c); ok {
+			follow_redirect(c, loc)
+			return
+		}
+	}
+
+	finish_final(c, err)
+}
+
+finish_final :: proc(c: ^Conn, err: Error) {
 	p := &c.parser
+	parser_destroy(p)
+
+	res: Response
 	if err == nil {
 		p.headers.readonly = true
 		p.trailers.readonly = true
@@ -613,6 +708,7 @@ finish :: proc(c: ^Conn, err: Error) {
 			trailers   = p.trailers,
 			cookies    = p.cookies[:],
 			body       = string(p.body[:]),
+			final_url  = target_url(c.cur_target, virtual.arena_allocator(c.res_arena)),
 			_arena     = c.res_arena,
 			_body      = p.body,
 			_allocator = c.allocator,
@@ -640,6 +736,160 @@ finish :: proc(c: ^Conn, err: Error) {
 	cb, user_data := c.cb, c.user_data
 	conn_free(c)
 	cb(res, err, user_data)
+}
+
+// Whether the current response is a redirect we should follow, and its Location header.
+redirect_location :: proc(c: ^Conn) -> (loc: string, ok: bool) {
+	if c.opts.max_redirects < 0 { return "", false }
+	status := c.parser.status
+	switch status {
+	case 301, 302, 303, 307, 308:
+	case:
+		return "", false
+	}
+	if (status == 307 || status == 308) && c.source.read != nil && c.source.rewind == nil {
+		// Can't resend a non-rewindable streaming upload: return the 307/308 to the caller.
+		return "", false
+	}
+	v, has := http.headers_get_unsafe(c.parser.headers, "location")
+	if !has || http.trim_ows(v) == "" { return "", false }
+	return v, true
+}
+
+follow_redirect :: proc(c: ^Conn, loc: string) {
+	if c.redirects >= c.opts.max_redirects {
+		finish_final(c, .Too_Many_Redirects)
+		return
+	}
+	if expired(c) {
+		finish_final(c, .Timeout)
+		return
+	}
+
+	status := c.parser.status
+	next_target, uerr := resolve_url(c.cur_target, loc, context.temp_allocator)
+	if uerr != nil {
+		finish_final(c, uerr)
+		return
+	}
+
+	cross_origin := !same_origin(c.cur_target, next_target)
+	log.debugf("client: redirect %i -> %s (cross_origin=%v)", status, target_url(next_target), cross_origin)
+	next_method := c.method
+	drop_body := false
+	switch status {
+	case 303:
+		if next_method != .Head { next_method = .Get }
+		drop_body = true
+	case 301, 302:
+		if next_method == .Post {
+			next_method = .Get
+			drop_body = true
+		}
+	case 307, 308:
+		// Method and body preserved.
+	}
+
+	// Return current connection to pool if clean, else close it.
+	if reusable(c) {
+		pool_put(c.key, {
+			socket  = c.socket,
+			ssl     = c.ssl,
+			rbio    = c.rbio,
+			wbio    = c.wbio,
+			expires = time.tick_add(time.tick_now(), c.opts.idle_timeout),
+		}, c.opts.max_idle_per_host)
+		c.socket, c.ssl, c.rbio, c.wbio = 0, nil, nil, nil
+	} else {
+		close_connection(c)
+	}
+
+	// Clean up per-hop response state.
+	parser_destroy(&c.parser)
+	virtual.arena_destroy(c.res_arena)
+	free(c.res_arena, c.allocator)
+	c.res_arena = nil
+	delete(c.parser.body)
+	c.parser.body = nil
+	delete(c.cin, c.allocator)
+	c.cin = nil
+	clear(&c.out)
+	clear(&c.buf)
+	delete(c.request, c.allocator)
+	c.request = nil
+
+	// Strip sensitive headers/cookies on cross-origin redirect and body headers when dropping body.
+	if cross_origin {
+		clear(&c.orig_cookies)
+	}
+	if drop_body {
+		c.orig_body = nil
+		c.source = {}
+	}
+	w := 0
+	for pair in c.orig_headers {
+		k := pair[0]
+		if http.ascii_equal_fold(k, "host") { continue }
+		if cross_origin && (http.ascii_equal_fold(k, "authorization") || http.ascii_equal_fold(k, "proxy-authorization") || http.ascii_equal_fold(k, "cookie")) {
+			continue
+		}
+		if drop_body && (http.ascii_equal_fold(k, "content-type") || http.ascii_equal_fold(k, "content-encoding") || http.ascii_equal_fold(k, "content-language") || http.ascii_equal_fold(k, "content-location")) {
+			continue
+		}
+		c.orig_headers[w] = pair
+		w += 1
+	}
+	resize(&c.orig_headers, w)
+
+	// Build the next hop's Request.
+	tmp_req: Request
+	request_init(&tmp_req, next_method, c.allocator)
+	defer request_destroy(&tmp_req)
+	for pair in c.orig_headers {
+		http.headers_set_unsafe(&tmp_req.headers, pair[0], pair[1])
+	}
+	for ck in c.orig_cookies {
+		append(&tmp_req.cookies, ck)
+	}
+	if len(c.orig_body) > 0 {
+		bytes.buffer_write(&tmp_req.body, c.orig_body)
+	}
+	tmp_req.source = c.source
+
+	c.method          = next_method
+	c.auto_decompress = should_auto_decompress(&tmp_req, c.opts)
+	c.redirects      += 1
+	c.reused          = false
+	c.got_bytes       = false
+	c.send_failed     = false
+	c.suppress_stream = false
+
+	req_bytes, ferr := format_request(&tmp_req, next_target, !c.opts.disable_keep_alive, c.allocator, c.auto_decompress)
+	if ferr != nil {
+		init_res_state(c, next_target)
+		finish_final(c, ferr)
+		return
+	}
+	c.request = req_bytes
+
+	if !init_res_state(c, next_target) {
+		cb, user_data := c.cb, c.user_data
+		conn_free(c)
+		cb({}, .Network_Error, user_data)
+		return
+	}
+
+	if c.key != "" && (c.source.read == nil || c.source.rewind != nil) {
+		if ic, ok := pool_get(c.key); ok {
+			adopt(c, ic)
+			send_request(c)
+			return
+		}
+	}
+
+	if cerr := connect(c); cerr != nil {
+		finish_final(c, cerr)
+	}
 }
 
 close_connection :: proc(c: ^Conn) {

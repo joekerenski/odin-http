@@ -57,8 +57,15 @@ Opts :: struct {
 	disable_keep_alive: bool,
 	// How long an idle connection is kept, defaults to 30s (servers often close theirs after a
 	// minute or more). How many are kept per origin, defaults to 4.
-	idle_timeout:       time.Duration,
-	max_idle_per_host:  int,
+	idle_timeout:        time.Duration,
+	max_idle_per_host:   int,
+	// Maximum HTTP redirects (301/302/303/307/308) to follow automatically. 0 uses the default
+	// (10); a negative value disables redirect following and returns the 3xx response directly.
+	max_redirects:       int,
+	// By default the client adds `Accept-Encoding: gzip, deflate` (unless the caller already set
+	// `Accept-Encoding` or `Range`, or the method is HEAD) and transparently decompresses matching
+	// responses. Set true to disable this.
+	disable_compression: bool,
 }
 
 Default_Opts :: Opts{
@@ -69,6 +76,7 @@ Default_Opts :: Opts{
 	max_body_size   = 16 * mem.Megabyte,
 	idle_timeout    = 30 * time.Second,
 	max_idle_per_host = 4,
+	max_redirects   = 10,
 }
 
 Error :: enum u8 {
@@ -105,6 +113,8 @@ Error :: enum u8 {
 	No_Event_Loop,
 	// The request's `Body_Source` failed, or produced more or less than its `length`.
 	Body_Source_Failed,
+	// Followed more than `Opts.max_redirects` redirects.
+	Too_Many_Redirects,
 }
 
 Request :: struct {
@@ -227,14 +237,16 @@ with_json :: proc(r: ^Request, v: any, opt: json.Marshal_Options = {}) -> json.M
 }
 
 Response :: struct {
-	status:   http.Status,
+	status:    http.Status,
 	// Lower-case names, repeated headers joined with ", ". Read-only.
-	headers:  http.Headers,
+	headers:   http.Headers,
 	// Trailer fields of a chunked body. Read-only.
-	trailers: http.Headers,
+	trailers:  http.Headers,
 	// From the Set-Cookie headers (unparseable ones are skipped).
-	cookies:  []http.Cookie,
-	body:     string,
+	cookies:   []http.Cookie,
+	body:      string,
+	// The final URL after any redirects.
+	final_url: string,
 
 	_arena:     ^virtual.Arena,
 	_body:      [dynamic]byte,
@@ -345,7 +357,20 @@ with_defaults :: proc(opts: Opts) -> Opts {
 	if o.max_body_size <= 0   { o.max_body_size   = Default_Opts.max_body_size }
 	if o.idle_timeout <= 0    { o.idle_timeout    = Default_Opts.idle_timeout }
 	if o.max_idle_per_host <= 0 { o.max_idle_per_host = Default_Opts.max_idle_per_host }
+	if o.max_redirects == 0   { o.max_redirects   = Default_Opts.max_redirects }
 	return o
+}
+
+// Whether the client should automatically request and decode gzip/deflate for `req`.
+@(private)
+should_auto_decompress :: proc(req: ^Request, opts: Opts) -> bool {
+	if opts.disable_compression || req.method == .Head { return false }
+	for name in req.headers._kv {
+		if http.ascii_equal_fold(name, "accept-encoding") || http.ascii_equal_fold(name, "range") {
+			return false
+		}
+	}
+	return true
 }
 
 // Headers the client sets itself (framing, connection management); a request can't set them.
@@ -358,7 +383,7 @@ close unless `keep_alive`, Content-Length when there is a body or the method exp
 body (unless it comes from `source`). Header names must be tokens and values field-content, cookies must be valid: nothing is
 escaped, an invalid request is refused.
 */
-format_request :: proc(req: ^Request, t: Target, keep_alive := false, allocator := context.allocator) -> (out: []byte, err: Error) {
+format_request :: proc(req: ^Request, t: Target, keep_alive := false, allocator := context.allocator, accept_encoding := false) -> (out: []byte, err: Error) {
 	sb := strings.builder_make(0, bytes.buffer_length(&req.body) + 256, allocator)
 	defer if err != nil { strings.builder_destroy(&sb) }
 
@@ -384,6 +409,9 @@ format_request :: proc(req: ^Request, t: Target, keep_alive := false, allocator 
 	}
 	if !http.headers_has_unsafe(req.headers, "accept") {
 		strings.write_string(&sb, "accept: */*\r\n")
+	}
+	if accept_encoding {
+		strings.write_string(&sb, "accept-encoding: gzip, deflate\r\n")
 	}
 	if !keep_alive { strings.write_string(&sb, "connection: close\r\n") }
 

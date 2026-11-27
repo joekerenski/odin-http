@@ -47,6 +47,9 @@ Parser :: struct {
 	max_body_size:   int,
 	// The request was HEAD: the response has no body whatever its headers say.
 	head_request:    bool,
+	// Whether the client automatically sent Accept-Encoding and should transparently decompress
+	// gzip/deflate responses.
+	auto_decompress: bool,
 
 	// Result.
 	status:          int,
@@ -66,23 +69,30 @@ Parser :: struct {
 	// Headers, cookies and trailers.
 	arena:           mem.Allocator,
 
+	decompressor:    Decompressor,
 	on_head:         proc(p: ^Parser) -> bool,
 	on_body:         proc(p: ^Parser, data: []byte) -> bool,
 	user_data:       rawptr,
 }
 
-parser_init :: proc(p: ^Parser, opts: Opts, head_request: bool, arena: mem.Allocator, body_allocator: mem.Allocator) {
+parser_init :: proc(p: ^Parser, opts: Opts, head_request: bool, arena: mem.Allocator, body_allocator: mem.Allocator, auto_decompress := false) {
 	p^ = {
 		max_header_size = opts.max_header_size,
 		max_headers     = opts.max_headers,
 		max_body_size   = opts.max_body_size,
 		head_request    = head_request,
+		auto_decompress = auto_decompress,
 		arena           = arena,
 	}
 	http.headers_init(&p.headers, arena)
 	http.headers_init(&p.trailers, arena)
 	p.cookies.allocator = arena
 	p.body.allocator = body_allocator
+}
+
+// Releases any internal decompression state owned by the parser (does not free `body` or `arena`).
+parser_destroy :: proc(p: ^Parser) {
+	decompress_destroy(&p.decompressor)
 }
 
 // Parses as much of `data` as possible. Returns how much was consumed; the rest has to be fed
@@ -117,11 +127,18 @@ parser_feed :: proc(p: ^Parser, data: []byte) -> (consumed: int, err: Error) {
 			body_bytes(p, data[pos:pos + n]) or_return
 			pos += n
 			p.left -= n
-			if p.left == 0 { p.state = .Done if p.state == .Body_Length else .Chunk_Data_End }
+			if p.left == 0 {
+				if p.state == .Body_Length {
+					decompress_finish(&p.decompressor) or_return
+					p.state = .Done
+				} else {
+					p.state = .Chunk_Data_End
+				}
+			}
 
 		case .Body_Close:
 			if pos == len(data) { return pos, .None }
-			if p.on_body == nil && len(p.body) + len(data) - pos > p.max_body_size { return pos, .Response_Too_Large }
+			if p.on_body == nil && !p.decompressor.active && len(p.body) + len(data) - pos > p.max_body_size { return pos, .Response_Too_Large }
 			body_bytes(p, data[pos:]) or_return
 			return len(data), .None
 
@@ -131,13 +148,23 @@ parser_feed :: proc(p: ^Parser, data: []byte) -> (consumed: int, err: Error) {
 	return pos, .None
 }
 
-// Body bytes: collected, or handed to `on_body` when streaming.
+// Body bytes: decompressed if requested, then collected or handed to `on_body` when streaming.
 @(private)
 body_bytes :: proc(p: ^Parser, data: []byte) -> Error {
+	if p.decompressor.active {
+		return decompress_feed(&p.decompressor, data, emit_body_bytes, p)
+	}
+	return emit_body_bytes(p, data)
+}
+
+@(private="file")
+emit_body_bytes :: proc(ctx: rawptr, data: []byte) -> Error {
+	p := (^Parser)(ctx)
 	if p.on_body != nil {
 		if !p.on_body(p, data) { return .Cancelled }
 		return .None
 	}
+	if len(p.body) + len(data) > p.max_body_size { return .Response_Too_Large }
 	append(&p.body, ..data)
 	return .None
 }
@@ -148,6 +175,7 @@ parser_eof :: proc(p: ^Parser) -> Error {
 	case .Done:
 		return .None
 	case .Body_Close:
+		decompress_finish(&p.decompressor) or_return
 		p.state = .Done
 		return .None
 	case .Status_Line, .Headers:
@@ -172,6 +200,7 @@ parse_line :: proc(p: ^Parser, line: string, raw_len: int) -> Error {
 		if p.section_bytes > p.max_header_size { return .Response_Too_Large }
 		if line == "" {
 			if p.state == .Trailers {
+				decompress_finish(&p.decompressor) or_return
 				p.state = .Done
 				return .None
 			}
@@ -189,7 +218,8 @@ parse_line :: proc(p: ^Parser, line: string, raw_len: int) -> Error {
 			p.section_bytes, p.section_count = 0, 0
 			return .None
 		}
-		if size > p.max_body_size - len(p.body) { return .Response_Too_Large }
+		if !p.decompressor.active && size > p.max_body_size - len(p.body) { return .Response_Too_Large }
+		if p.decompressor.active && size > p.max_body_size { return .Response_Too_Large }
 		p.left = size
 		p.state = .Chunk_Data
 
@@ -252,6 +282,16 @@ add_field :: proc(p: ^Parser, line: string, trailer: bool) -> Error {
 @(private)
 headers_done :: proc(p: ^Parser) -> Error {
 	body_framing(p) or_return
+	if p.status >= 200 && p.state != .Done && p.auto_decompress {
+		if ce, has := http.headers_get_unsafe(p.headers, "content-encoding"); has {
+			if enc := parse_content_encoding(ce); enc != .None {
+				if !decompress_init(&p.decompressor, enc) { return .Invalid_Response }
+				// The decoded body no longer matches the wire Content-Encoding or Content-Length.
+				http.headers_delete_unsafe(&p.headers, "content-encoding")
+				http.headers_delete_unsafe(&p.headers, "content-length")
+			}
+		}
+	}
 	if p.status >= 200 && p.on_head != nil && !p.on_head(p) { return .Cancelled }
 	return .None
 }

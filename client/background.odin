@@ -47,6 +47,7 @@ background_start :: proc() -> bool {
 				if err := nbio.tick(); err != nil {
 					log.errorf("client: event loop error: %v", err)
 				}
+				free_all(context.temp_allocator)
 			}
 		})
 		t.init_context = runtime.default_context()
