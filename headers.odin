@@ -38,7 +38,13 @@ headers_set_unsafe :: #force_inline proc(h: ^Headers, k: string, v: string, loc 
 }
 
 headers_get :: proc(h: Headers, k: string) -> (string, bool) #optional_ok {
-	return h._kv[sanitize_key(h, k)]
+	buf: [128]byte
+	if key, ok := lower_key_stack(k, buf[:]); ok {
+		return h._kv[key]
+	}
+	key := sanitize_key(h, k)
+	defer delete(key, h._kv.allocator if h._kv.allocator.procedure != nil else context.temp_allocator)
+	return h._kv[key]
 }
 
 /*
@@ -61,7 +67,13 @@ headers_entry_unsafe :: #force_inline proc(h: ^Headers, k: string, loc := #calle
 }
 
 headers_has :: proc(h: Headers, k: string) -> bool {
-	return sanitize_key(h, k) in h._kv
+	buf: [128]byte
+	if key, ok := lower_key_stack(k, buf[:]); ok {
+		return key in h._kv
+	}
+	key := sanitize_key(h, k)
+	defer delete(key, h._kv.allocator if h._kv.allocator.procedure != nil else context.temp_allocator)
+	return key in h._kv
 }
 
 /*
@@ -72,7 +84,13 @@ headers_has_unsafe :: #force_inline proc(h: Headers, k: string) -> bool {
 }
 
 headers_delete :: proc(h: ^Headers, k: string) -> (deleted_key: string, deleted_value: string) {
-	return delete_key(&h._kv, sanitize_key(h^, k))
+	buf: [128]byte
+	if key, ok := lower_key_stack(k, buf[:]); ok {
+		return delete_key(&h._kv, key)
+	}
+	key := sanitize_key(h^, k)
+	defer delete(key, h._kv.allocator if h._kv.allocator.procedure != nil else context.temp_allocator)
+	return delete_key(&h._kv, key)
 }
 
 /*
@@ -99,6 +117,19 @@ headers_set_content_type_mime :: #force_inline proc(h: ^Headers, ct: Mime_Type) 
 
 headers_set_close :: #force_inline proc(h: ^Headers) {
 	headers_set_unsafe(h, "connection", "close")
+}
+
+// Lowercases an ASCII header name into a caller-provided stack buffer when it fits and contains no '\n'.
+@(private="file")
+lower_key_stack :: proc(k: string, buf: []byte) -> (string, bool) {
+	if len(k) > len(buf) { return "", false }
+	for i in 0 ..< len(k) {
+		ch := k[i]
+		if ch == '\n' { return "", false }
+		if ch >= 'A' && ch <= 'Z' { ch += 32 }
+		buf[i] = ch
+	}
+	return string(buf[:len(k)]), true
 }
 
 /*

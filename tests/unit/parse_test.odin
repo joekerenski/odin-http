@@ -241,3 +241,36 @@ url_parsing :: proc(t: ^testing.T) {
 	u = http.url_parse("/")
 	testing.expect(t, u.path == "/")
 }
+
+@(test)
+etag_and_accept_encoding_and_headers_lookup :: proc(t: ^testing.T) {
+	// etag_matches
+	testing.expect(t, http.etag_matches("\"abc\"", "\"abc\"", weak = true))
+	testing.expect(t, http.etag_matches("W/\"abc\"", "\"abc\"", weak = true))
+	testing.expect(t, !http.etag_matches("W/\"abc\"", "\"abc\"", weak = false))
+	testing.expect(t, http.etag_matches("\"x\", W/\"abc\", \"y\"", "\"abc\"", weak = true))
+	testing.expect(t, http.etag_matches("*", "\"abc\"", weak = true))
+	testing.expect(t, !http.etag_matches("\"other\"", "\"abc\"", weak = true))
+
+	// accept_encoding_allows
+	testing.expect(t, http.accept_encoding_allows("gzip, deflate, br", "gzip"))
+	testing.expect(t, http.accept_encoding_allows("br, GZIP;q=0.5", "gzip"))
+	testing.expect(t, !http.accept_encoding_allows("gzip;q=0, br", "gzip"))
+	testing.expect(t, !http.accept_encoding_allows("gzip; q=0.000", "gzip"))
+	testing.expect(t, http.accept_encoding_allows("*", "gzip"))
+	testing.expect(t, !http.accept_encoding_allows("*;q=0", "gzip"))
+	testing.expect(t, !http.accept_encoding_allows("gzip;q=0, *", "gzip"))
+
+	// Zero-leak header lookup / delete on tracking allocator.
+	h: http.Headers
+	http.headers_init(&h, context.allocator)
+	defer delete(h._kv)
+	http.headers_set_unsafe(&h, "content-type", "text/plain")
+	v, ok := http.headers_get(h, "Content-Type")
+	testing.expect(t, ok && v == "text/plain")
+	testing.expect(t, http.headers_has(h, "CONTENT-TYPE"))
+	testing.expect(t, !http.headers_has(h, "X-Missing"))
+	dk, dv := http.headers_delete(&h, "Content-Type")
+	testing.expect(t, dk == "content-type" && dv == "text/plain")
+	testing.expect(t, !http.headers_has(h, "content-type"))
+}

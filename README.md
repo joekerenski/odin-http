@@ -150,8 +150,11 @@ main :: proc() {
 the core count). Handlers run on those threads and must not block: anything slow (reading the body, calling
 another service with `client.request_async`, timers) continues in a callback, and the handler (or a
 callback) calls `respond` exactly once. `context.temp_allocator` belongs to the request and is freed after
-the response. Responses can also be streamed with `response_writer_init` (chunked): set
-`res.status` first (a response starts out as 404), and end it with `io.close`.
+the response. Responses can also be built with `response_writer_init`, streamed incrementally to the wire
+with `response_stream` / `response_stream_write` / `response_stream_end`, or pushed as Server-Sent Events
+with `sse_start` / `sse_send` / `sse_comment`. Wrap a handler with `http.compress` to gzip-compress
+responses when the client accepts it; `respond_file`/`respond_dir` automatically handle `ETag`,
+`Last-Modified`, `If-None-Match`/`If-Modified-Since` (304), `Range`, and `If-Range`.
 
 **Limits and timeouts** (`Server_Opts`, defaults in `Default_Server_Opts`): request line and header section
 8000 bytes, 100 header fields, bodies 8 MiB (in memory, see below), `max_connections`, 30s to send the
@@ -271,6 +274,12 @@ proxy :: proc(req: ^http.Request, res: ^http.Response) {
   chunked, optionally rewindable). It sends 64 KiB at a time as the server takes it. While sending, each
   write has `stall_timeout` (60s) instead of `timeout`. If the server answers before the body is
   complete (a 413), the client stops and returns that answer.
+- Redirects: 301/302/303/307/308 redirects are followed automatically (up to `Opts.max_redirects`,
+  default 10; `< 0` disables), resolving relative `Location` URLs and stripping `Authorization` and
+  `Cookie` headers on cross-origin hops. The final URL is in `res.final_url`.
+- Compression: by default the client sends `Accept-Encoding: gzip, deflate` and transparently decompresses
+  matching responses (enforcing `max_body_size` against decompression bombs); set
+  `Opts.disable_compression = true` to opt out.
 - Requests are validated, not escaped: a header value with a line break or an invalid cookie is refused
   with `.Invalid_Request`.
 - Names are resolved with a blocking DNS lookup.

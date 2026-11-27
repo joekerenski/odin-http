@@ -767,14 +767,19 @@ follow_redirect :: proc(c: ^Conn, loc: string) {
 	}
 
 	status := c.parser.status
-	next_target, uerr := resolve_url(c.cur_target, loc, context.temp_allocator)
+	scratch: virtual.Arena
+	_ = virtual.arena_init_growing(&scratch)
+	defer virtual.arena_destroy(&scratch)
+	scratch_alloc := virtual.arena_allocator(&scratch)
+
+	next_target, uerr := resolve_url(c.cur_target, loc, scratch_alloc)
 	if uerr != nil {
 		finish_final(c, uerr)
 		return
 	}
 
 	cross_origin := !same_origin(c.cur_target, next_target)
-	log.debugf("client: redirect %i -> %s (cross_origin=%v)", status, target_url(next_target), cross_origin)
+	log.debugf("client: redirect %i -> %s (cross_origin=%v)", status, target_url(next_target, scratch_alloc), cross_origin)
 	next_method := c.method
 	drop_body := false
 	switch status {

@@ -162,6 +162,36 @@ expect_healthy :: proc(t: ^testing.T, ts: ^Test_Server, loc := #caller_location)
 //            discarded, the connection stays)
 //   other    "hello"
 @(private="file")
+Stress_Sup :: struct { req: ^http.Request, res: ^http.Response, n: int, sum: u64, done: bool }
+
+@(private="file")
+stress_sup_respond :: proc(sup: ^Stress_Sup) {
+	http.respond_plain(sup.res, fmt.tprintf("%i %x", sup.n, sup.sum))
+}
+
+@(private="file")
+stress_sup_on_piece :: proc(sup: rawptr, data: []byte, done: bool, err: http.Body_Error) {
+	sup := (^Stress_Sup)(sup)
+	if err != nil {
+		http.respond(sup.res, http.body_error_status(err))
+		return
+	}
+	sup.n   += len(data)
+	sup.sum  = hash.fnv64a(data, sup.sum)
+	sup.done = done
+	switch sup.req.url.path {
+	case "/sup-reject":
+		http.respond_plain(sup.res, "rejected")
+	case "/sup-slow":
+		nbio.timeout_poly(time.Duration(rand.int_max(3)) * time.Millisecond, sup, proc(_: ^nbio.Operation, sup: ^Stress_Sup) {
+			if sup.done { stress_sup_respond(sup) } else { http.body_stream_next(sup.req) }
+		})
+	case:
+		if done { stress_sup_respond(sup) } else { http.body_stream_next(sup.req) }
+	}
+}
+
+@(private="file")
 stress_handler :: proc(s: ^Stress) -> http.Handler {
 	return {
 		user_data = s,
@@ -177,33 +207,9 @@ stress_handler :: proc(s: ^Stress) -> http.Handler {
 					http.respond_plain(res, body)
 				})
 			case "/sup", "/sup-slow", "/sup-reject":
-				Sup :: struct { req: ^http.Request, res: ^http.Response, n: int, sum: u64, done: bool }
-				sup := new(Sup, context.temp_allocator)
+				sup := new(Stress_Sup, context.temp_allocator)
 				sup^ = {req = req, res = res, sum = 0xcbf29ce484222325}
-				on_piece :: proc(sup: rawptr, data: []byte, done: bool, err: http.Body_Error) {
-					sup := (^Sup)(sup)
-					if err != nil {
-						http.respond(sup.res, http.body_error_status(err))
-						return
-					}
-					sup.n   += len(data)
-					sup.sum  = hash.fnv64a(data, sup.sum)
-					sup.done = done
-					switch sup.req.url.path {
-					case "/sup-reject":
-						http.respond_plain(sup.res, "rejected")
-					case "/sup-slow":
-						nbio.timeout_poly(time.Duration(rand.int_max(3)) * time.Millisecond, sup, proc(_: ^nbio.Operation, sup: ^Sup) {
-							if sup.done { sup_respond(sup) } else { http.body_stream_next(sup.req) }
-						})
-					case:
-						if done { sup_respond(sup) } else { http.body_stream_next(sup.req) }
-					}
-				}
-				sup_respond :: proc(sup: ^Sup) {
-					http.respond_plain(sup.res, fmt.tprintf("%i %x", sup.n, sup.sum))
-				}
-				http.body_stream(req, 1 << 20, sup, on_piece)
+				http.body_stream(req, 1 << 20, sup, stress_sup_on_piece)
 			case "/big":
 				http.respond_plain(res, string(big_body[:]))
 			case "/slow":
