@@ -179,3 +179,64 @@ static_file_preserves_content_type :: proc(t: ^testing.T) {
 	resp = roundtrip(ts, "GET /override HTTP/1.1\r\nHost: x\r\n\r\n")
 	testing.expectf(t, status_of(resp) == 200 && strings.contains(resp, "content-type: application/json"), "got %q", resp)
 }
+
+@(private="file")
+header_val :: proc(resp: string, name: string) -> string {
+	head := resp
+	if i := strings.index(resp, "\r\n\r\n"); i >= 0 { head = resp[:i] }
+	prefix := fmt.tprintf("\r\n%s: ", name)
+	if idx := strings.index(head, prefix); idx >= 0 {
+		rest := head[idx + len(prefix):]
+		if end := strings.index(rest, "\r\n"); end >= 0 { return rest[:end] }
+		return rest
+	}
+	return ""
+}
+
+@(test)
+static_conditional_requests :: proc(t: ^testing.T) {
+	ts := server_start(t, static_handler())
+	defer server_stop(ts)
+
+	// 1. Initial GET returns ETag and Last-Modified.
+	resp := roundtrip(ts, "GET /static/a.txt HTTP/1.1\r\nHost: x\r\n\r\n")
+	testing.expect_value(t, status_of(resp), 200)
+	etag := header_val(resp, "etag")
+	last_mod := header_val(resp, "last-modified")
+	testing.expectf(t, len(etag) > 2 && etag[0] == '"' && etag[len(etag) - 1] == '"', "bad etag %q", etag)
+	testing.expectf(t, len(last_mod) > 0 && strings.has_suffix(last_mod, " GMT"), "bad last-modified %q", last_mod)
+
+	// 2. If-None-Match exact, weak, wildcard, and keep-alive after 304.
+	r304 := roundtrip(ts, fmt.tprintf("GET /static/a.txt HTTP/1.1\r\nHost: x\r\nIf-None-Match: %s\r\n\r\nGET /static/a.txt HTTP/1.1\r\nHost: x\r\n\r\n", etag))
+	testing.expectf(t, count_responses(r304) == 2 && status_of(r304) == 304 && strings.has_suffix(r304, "hello file"), "inm exact: %q", r304)
+
+	r304_weak := roundtrip(ts, fmt.tprintf("GET /static/a.txt HTTP/1.1\r\nHost: x\r\nIf-None-Match: \"other\", W/%s\r\n\r\n", etag))
+	testing.expectf(t, status_of(r304_weak) == 304 && !strings.contains(r304_weak, "hello file") && !strings.contains(r304_weak, "content-length"), "inm weak: %q", r304_weak)
+
+	r304_star := roundtrip(ts, "GET /static/a.txt HTTP/1.1\r\nHost: x\r\nIf-None-Match: *\r\n\r\n")
+	testing.expect_value(t, status_of(r304_star), 304)
+
+	// Mismatched If-None-Match returns 200 even if If-Modified-Since would match (RFC 9110 13.1.3).
+	r200_prec := roundtrip(ts, fmt.tprintf("GET /static/a.txt HTTP/1.1\r\nHost: x\r\nIf-None-Match: \"nope\"\r\nIf-Modified-Since: %s\r\n\r\n", last_mod))
+	testing.expectf(t, status_of(r200_prec) == 200 && strings.has_suffix(r200_prec, "hello file"), "inm precedence: %q", r200_prec)
+
+	// 3. If-Modified-Since matching returns 304; older date returns 200.
+	r304_ims := roundtrip(ts, fmt.tprintf("GET /static/a.txt HTTP/1.1\r\nHost: x\r\nIf-Modified-Since: %s\r\n\r\n", last_mod))
+	testing.expectf(t, status_of(r304_ims) == 304 && !strings.contains(r304_ims, "hello file"), "ims match: %q", r304_ims)
+
+	r200_old := roundtrip(ts, "GET /static/a.txt HTTP/1.1\r\nHost: x\r\nIf-Modified-Since: Mon, 01 Jan 2001 00:00:00 GMT\r\n\r\n")
+	testing.expectf(t, status_of(r200_old) == 200 && strings.has_suffix(r200_old, "hello file"), "ims old: %q", r200_old)
+
+	// 4. If-Range: strong ETag or matching date -> 206; weak ETag or mismatch -> full 200.
+	r206_etag := roundtrip(ts, fmt.tprintf("GET /static/a.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=0-4\r\nIf-Range: %s\r\n\r\n", etag))
+	testing.expectf(t, status_of(r206_etag) == 206 && strings.has_suffix(r206_etag, "\r\n\r\nhello"), "if-range etag: %q", r206_etag)
+
+	r206_date := roundtrip(ts, fmt.tprintf("GET /static/a.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=0-4\r\nIf-Range: %s\r\n\r\n", last_mod))
+	testing.expectf(t, status_of(r206_date) == 206 && strings.has_suffix(r206_date, "\r\n\r\nhello"), "if-range date: %q", r206_date)
+
+	r200_weak_ir := roundtrip(ts, fmt.tprintf("GET /static/a.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=0-4\r\nIf-Range: W/%s\r\n\r\n", etag))
+	testing.expectf(t, status_of(r200_weak_ir) == 200 && strings.has_suffix(r200_weak_ir, "\r\n\r\nhello file"), "if-range weak: %q", r200_weak_ir)
+
+	r200_mismatch_ir := roundtrip(ts, "GET /static/a.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=0-4\r\nIf-Range: \"stale\"\r\n\r\n")
+	testing.expectf(t, status_of(r200_mismatch_ir) == 200 && strings.has_suffix(r200_mismatch_ir, "\r\n\r\nhello file"), "if-range stale: %q", r200_mismatch_ir)
+}

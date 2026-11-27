@@ -267,3 +267,55 @@ parse_range :: proc "contextless" (value: string, size: int) -> (start, length: 
 		return first, last - first + 1, .Partial
 	}
 }
+
+/*
+Reports whether an `If-None-Match` or `If-Match` header value (comma-separated entity-tags or `*`)
+matches `etag` (which must be a valid entity-tag like `"abc"` or `W/"abc"`).
+
+When `weak` is true (used for `If-None-Match`, RFC 9110 8.8.3.2), weak tags (`W/"..."`) match
+strong or weak tags with the same opaque value. When `weak` is false (strong comparison, used for
+`If-Match` / `If-Range`), a weak tag never matches.
+*/
+etag_matches :: proc "contextless" (header_value: string, etag: string, weak := true) -> bool {
+	tag_opaque :: proc "contextless" (t: string) -> (opaque: string, is_weak: bool, ok: bool) {
+		s := trim_ows(t)
+		if len(s) >= 2 && s[0] == 'W' && s[1] == '/' {
+			is_weak = true
+			s = s[2:]
+		}
+		if len(s) < 2 || s[0] != '"' || s[len(s) - 1] != '"' { return "", false, false }
+		return s[1:len(s) - 1], is_weak, true
+	}
+
+	target_opaque, target_weak, target_ok := tag_opaque(etag)
+	if !target_ok { return false }
+	if !weak && target_weak { return false }
+
+	hv := trim_ows(header_value)
+	if hv == "*" { return true }
+
+	i := 0
+	for i < len(hv) {
+		// Skip whitespace and commas between tags.
+		for i < len(hv) && (hv[i] == ' ' || hv[i] == '\t' || hv[i] == ',') { i += 1 }
+		if i >= len(hv) { break }
+
+		start := i
+		if i + 2 <= len(hv) && hv[i] == 'W' && hv[i + 1] == '/' { i += 2 }
+		if i >= len(hv) || hv[i] != '"' {
+			// Invalid tag: skip to next comma.
+			for i < len(hv) && hv[i] != ',' { i += 1 }
+			continue
+		}
+		i += 1
+		for i < len(hv) && hv[i] != '"' { i += 1 }
+		if i >= len(hv) { break }
+		i += 1
+
+		cand_opaque, cand_weak, cand_ok := tag_opaque(hv[start:i])
+		if cand_ok && cand_opaque == target_opaque && (weak || !cand_weak) {
+			return true
+		}
+	}
+	return false
+}

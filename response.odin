@@ -31,7 +31,14 @@ Response :: struct {
 	// Whether the written heading contains `connection: close`.
 	_close_written:   bool,
 	// A file to send after the heading, see `respond_file`. The handle is owned by the response.
-	_file:            Maybe(Response_File),
+	_file:              Maybe(Response_File),
+	// Set by `response_writer_init` (chunked body in `_buf`).
+	_is_chunked_writer: bool,
+	// Set by the `compress` middleware.
+	_compress_vary:     bool,
+	_compress_gzip:     bool,
+	_compress_level:    u8,
+	_compress_min_size: int,
 }
 
 @(private)
@@ -136,6 +143,7 @@ Set `r.status` before calling this (or use `response_status` afterwards): a resp
 NOTE: You need to call io.close (or io.destroy, which closes) to end the body and send the response.
 */
 response_writer_init :: proc(rw: ^Response_Writer, r: ^Response, buffer: []byte) -> io.Writer {
+	r._is_chunked_writer = true
 	headers_set_unsafe(&r.headers, "transfer-encoding", "chunked")
 	_response_write_heading(r, -1)
 
@@ -407,6 +415,11 @@ response_send_got_body :: proc(r: ^Response, will_close: bool) {
 		_response_write_heading(r, 0)
 	}
 
+	if r._compress_vary {
+		response_maybe_compress(r, conn)
+		if will_close { _response_ensure_close_header(r) }
+	}
+
 	buf := bytes.buffer_to_bytes(&r._buf)
 
 	// RFC 9110 9.3.2: The server SHOULD send the same header fields in response to a HEAD request
@@ -543,7 +556,7 @@ clean_request_loop :: proc(conn: ^Connection, close: Maybe(bool) = nil) {
 // (Successful) response to a CONNECT request.
 @(private)
 response_needs_content_length :: proc(r: ^Response, conn: ^Connection) -> bool {
-	if status_is_informational(r.status) || r.status == .No_Content {
+	if status_is_informational(r.status) || r.status == .No_Content || r.status == .Not_Modified {
 		return false
 	}
 

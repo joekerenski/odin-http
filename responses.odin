@@ -8,6 +8,8 @@ import "core:nbio"
 import "core:net"
 import "core:path/filepath"
 import "core:strings"
+import "core:sys/posix"
+import "core:time"
 
 // Sets the response to one that sends the given HTML.
 respond_html :: proc(r: ^Response, html: string, status: Status = .OK, loc := #caller_location) {
@@ -85,18 +87,69 @@ respond_file :: proc(r: ^Response, path: string, content_type: Maybe(Mime_Type) 
 		headers_set_unsafe(&r.headers, "x-content-type-options", "nosniff")
 
 		req := &r._conn.loop.req
-		if range_value, has_range := headers_get_unsafe(req.headers, "range"); has_range && !headers_has_unsafe(req.headers, "if-range") {
-			switch rstart, rlength, res := parse_range(range_value, size); res {
-			case .None:
-			case .Partial:
-				start, length = rstart, rlength
-				r.status = .Partial_Content
-				headers_set_unsafe(&r.headers, "content-range", fmt.tprintf("bytes %i-%i/%i", start, start + length - 1, size))
-			case .Unsatisfiable:
+		st: posix.stat_t
+		has_stat := posix.fstat(posix.FD(op.stat.handle), &st) == .OK
+		mtime_sec := i64(st.st_mtim.tv_sec) if has_stat else 0
+		mtime_nsec := i64(st.st_mtim.tv_nsec) if has_stat else 0
+		etag: string
+		if has_stat {
+			if existing, has := headers_get_unsafe(r.headers, "etag"); has {
+				etag = existing
+			} else {
+				etag = fmt.tprintf("\"%x-%x-%x\"", size, mtime_sec, mtime_nsec)
+				headers_set_unsafe(&r.headers, "etag", etag)
+			}
+			if !headers_has_unsafe(r.headers, "last-modified") {
+				headers_set_unsafe(&r.headers, "last-modified", date_string(time.unix(mtime_sec, 0), context.temp_allocator))
+			}
+
+			// Conditional GET/HEAD (RFC 9110 13.1.2, 13.1.3): If-None-Match takes precedence over
+			// If-Modified-Since.
+			not_modified := false
+			if inm, has_inm := headers_get_unsafe(req.headers, "if-none-match"); has_inm {
+				not_modified = etag_matches(inm, etag, weak = true)
+			} else if ims, has_ims := headers_get_unsafe(req.headers, "if-modified-since"); has_ims {
+				if ims_time, ok := date_parse(ims); ok && mtime_sec <= time.to_unix_seconds(ims_time) {
+					not_modified = true
+				}
+			}
+			if not_modified {
 				nbio.close(op.stat.handle)
-				headers_set_unsafe(&r.headers, "content-range", fmt.tprintf("bytes */%i", size))
-				respond_with_status(r, .Range_Not_Satisfiable)
+				headers_delete_unsafe(&r.headers, "content-type")
+				headers_delete_unsafe(&r.headers, "accept-ranges")
+				respond_with_status(r, .Not_Modified)
 				return
+			}
+		}
+
+		if range_value, has_range := headers_get_unsafe(req.headers, "range"); has_range {
+			range_allowed := true
+			if ir, has_ir := headers_get_unsafe(req.headers, "if-range"); has_ir {
+				range_allowed = false
+				if has_stat {
+					ir_t := trim_ows(ir)
+					if strings.has_prefix(ir_t, "\"") || strings.has_prefix(ir_t, "W/") {
+						// RFC 9110 13.1.5: If-Range requires strong ETag comparison.
+						range_allowed = etag_matches(ir_t, etag, weak = false)
+					} else if ir_time, ok := date_parse(ir_t); ok {
+						range_allowed = mtime_sec == time.to_unix_seconds(ir_time)
+					}
+				}
+			}
+
+			if range_allowed {
+				switch rstart, rlength, res := parse_range(range_value, size); res {
+				case .None:
+				case .Partial:
+					start, length = rstart, rlength
+					r.status = .Partial_Content
+					headers_set_unsafe(&r.headers, "content-range", fmt.tprintf("bytes %i-%i/%i", start, start + length - 1, size))
+				case .Unsatisfiable:
+					nbio.close(op.stat.handle)
+					headers_set_unsafe(&r.headers, "content-range", fmt.tprintf("bytes */%i", size))
+					respond_with_status(r, .Range_Not_Satisfiable)
+					return
+				}
 			}
 		}
 
