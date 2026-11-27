@@ -376,7 +376,9 @@ _server_thread_shutdown :: proc(s: ^Server, loc := #caller_location) {
 		for sock, conn in td.conns {
 			#partial switch conn.state {
 			case .Active, .Will_Close:
-				if force && !forced {
+				if conn.response_stream != nil {
+					response_stream_on_shutdown(conn, force && !forced)
+				} else if force && !forced {
 					// Shutting the socket down makes the pending operations of the connection
 					// fail, which runs the normal cleanup path.
 					log.warnf("shutdown: forcefully closing active connection %i", sock)
@@ -540,9 +542,11 @@ Connection :: struct {
 	// Closing: reading and discarding until the client closes too, see `connection_close`.
 	lingering:      bool,
 	// State of a pending "100 Continue" write.
-	continue_state: rawptr,
+	continue_state:  rawptr,
 	// Set once the connection is hijacked, see `response_hijack`.
-	hijack:         ^Hijack_State,
+	hijack:          ^Hijack_State,
+	// Set while streaming a response incrementally, see `response_stream`.
+	response_stream: ^Response_Stream,
 }
 
 // Loop/request cycle state.
