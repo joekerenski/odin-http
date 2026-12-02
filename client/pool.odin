@@ -7,7 +7,7 @@ import "core:net"
 import "core:sync"
 import "core:time"
 
-import "../openssl"
+import http ".."
 
 /*
 Idle connections, kept for later requests to the same origin (scheme, host, port, and CA file).
@@ -26,8 +26,7 @@ MAX_IDLE_TOTAL :: 64
 @(private)
 Idle_Conn :: struct {
 	socket:     net.TCP_Socket,
-	ssl:        ^openssl.SSL,
-	rbio, wbio: ^openssl.BIO,
+	session:    http.TLS_Session,
 	expires:    time.Tick,
 }
 
@@ -178,6 +177,6 @@ idle_alive :: proc(ic: Idle_Conn) -> bool {
 
 @(private)
 idle_close :: proc(ic: Idle_Conn) {
-	if ic.ssl != nil { openssl.SSL_free(ic.ssl) }
+	if ic.session != nil { http.tls_engine.session_free(ic.session) }
 	net.close(ic.socket)
 }

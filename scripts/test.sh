@@ -94,6 +94,19 @@ check_examples() {
 	done
 }
 
+# Plain HTTP doesn't link OpenSSL, only importing odin-http/openssl does. Built without OpenSSL's linker
+# path (no $DEFS), and the binary's libraries checked: Linux finds libssl on the default path anyway.
+check_no_openssl() {
+	odin build tests/no_openssl -vet --strict-style -out:"$OUT/no_openssl" || return 1
+	local libs
+	if [ "$(uname)" = Darwin ]; then libs=$(otool -L "$OUT/no_openssl"); else libs=$(ldd "$OUT/no_openssl"); fi
+	if echo "$libs" | grep -Eq 'libssl|libcrypto'; then
+		echo "links OpenSSL without importing odin-http/openssl:"
+		echo "$libs"
+		return 1
+	fi
+}
+
 # Smaller io_uring rings for the stress tests. Their client sessions each create and destroy an event
 # loop; Linux charges every ring to `ulimit -l` (often 8 MiB, ~38 rings of nbio's default 2048
 # entries) and only gives it back a while after it's destroyed, so default-sized rings run out.
@@ -103,6 +116,7 @@ STRESS_NAMES=${STRESS_NAMES:-tests_server.stress_http,tests_server.stress_websoc
 
 echo "odin $(odin version | awk '{print $NF}') on $(uname -sm)"
 step "examples typecheck"     check_examples
+step "plain HTTP, no OpenSSL"  check_no_openssl
 step "unit"                   odin test tests/unit      -vet --strict-style $DEFS -out:"$OUT/unit"
 step "websocket codec"        odin test tests/websocket -vet --strict-style $DEFS -out:"$OUT/ws"
 step "client"                 odin test tests/client    -vet --strict-style $DEFS -out:"$OUT/client"

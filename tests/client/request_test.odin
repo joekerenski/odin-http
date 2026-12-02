@@ -1,6 +1,7 @@
 package tests_client
 
 import "core:bytes"
+import "core:log"
 import "core:strings"
 import "core:testing"
 
@@ -114,4 +115,16 @@ request_format :: proc(t: ^testing.T) {
 		testing.expectf(t, err == .Invalid_Request && out == nil, "%v: %v", b, err)
 		client.request_destroy(&r)
 	}
+}
+
+// This package doesn't import a TLS engine: https:// must fail, not go out in plain text.
+@(test)
+https_without_engine :: proc(t: ^testing.T) {
+	testing.expect(t, http.tls_engine == nil, "a TLS engine is installed in a package that imports none")
+	// The missing engine is logged as an error, which would fail the test.
+	context.logger = log.nil_logger()
+	// An address: nothing is resolved, and the check comes before connecting.
+	res, err := client.get("https://127.0.0.1:9/")
+	defer client.response_destroy(&res)
+	testing.expectf(t, err == client.Error.TLS_Unavailable, "want TLS_Unavailable, got %v", err)
 }

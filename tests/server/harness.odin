@@ -16,6 +16,8 @@ import "core:thread"
 import "core:time"
 
 import http "../.."
+// The TLS engine, for the HTTPS, https:// and wss:// tests.
+import _ "../../openssl"
 
 Test_Server :: struct {
 	server:  http.Server,

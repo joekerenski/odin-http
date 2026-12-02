@@ -12,7 +12,7 @@ An HTTP/1.1 server, an HTTP(S) client and WebSockets for [Odin](https://odin-lan
 | `odin-http` | `http` | The server: routing, middleware, request bodies (also streamed, and multipart forms), cookies, static files, streaming responses, rate limiting |
 | `odin-http/client` | `client` | HTTP/1.1 client for `http://` and `https://`, blocking or async, with connection reuse, streamed downloads and uploads |
 | `odin-http/websocket` | `websocket` | WebSockets (RFC 6455 + permessage-deflate): server upgrade and `ws://`/`wss://` client |
-| `odin-http/openssl` | `openssl` | OpenSSL 3 bindings used by the client and WebSocket TLS (you don't need to import it) |
+| `odin-http/openssl` | `openssl` | The TLS engine: import it for HTTPS, `https://` and `wss://` (`import _ "libs:odin-http/openssl"`) |
 
 The server speaks HTTP, and HTTPS with a certificate you give it ([HTTPS](#https)); or put
 [Caddy](#running-behind-caddy) in front for automatic certificates and HTTP/2/3. The clients speak TLS
@@ -37,15 +37,26 @@ themselves and always verify certificates.
 
 ## Installation
 
-Needs a recent Odin (developed against `dev-2026-08`), OpenSSL 3 or later, and zlib:
+Needs Odin `dev-2026-12` or later (it follows Odin's latest release) and zlib. TLS (the server's HTTPS,
+the client's `https://`, `wss://`) also needs OpenSSL 3 or later:
 
 ```sh
 brew install openssl                    # macOS (zlib comes with the OS)
 sudo apt install libssl-dev zlib1g-dev  # Debian/Ubuntu
 ```
 
-Homebrew keeps OpenSSL in its own prefix, off the linker's path, so on macOS a build adds it:
-`-extra-linker-flags:"-L$(brew --prefix openssl)/lib"` (`scripts/test.sh` does).
+**TLS is opt-in.** The server, the client and WebSockets don't link a TLS library; importing the OpenSSL
+engine adds it:
+
+```odin
+import _ "libs:odin-http/openssl"
+```
+
+Without it, plain HTTP works and anything TLS fails with an error that names the missing import
+(`TLS_Error.Unavailable`, `client.Error.TLS_Unavailable`, `ws.Dial_Error.TLS_Unavailable`), never in plain
+text. Homebrew keeps OpenSSL in its own prefix, off the linker's path, so on macOS a build that imports
+the engine adds it: `-extra-linker-flags:"-L$(brew --prefix openssl)/lib"` (`scripts/test.sh` does).
+Behind [Caddy](#running-behind-caddy) the server needs no TLS at all.
 
 Odin has no package manager: put the repository somewhere and import it, either through a collection or
 by path.
@@ -368,6 +379,8 @@ connect :: proc() {
 ## HTTPS
 
 ```odin
+import _ "libs:odin-http/openssl" // the TLS engine, see Installation
+
 opts := http.Default_Server_Opts
 opts.tls = http.TLS_Opts{
 	cert_file    = "/etc/letsencrypt/live/example.com/fullchain.pem",
@@ -452,7 +465,7 @@ odin-http/
 ├── *.odin          package http (the server)
 ├── client/         package client
 ├── websocket/      package websocket
-├── openssl/        package openssl
+├── openssl/        package openssl (the TLS engine, imported for HTTPS)
 ├── examples/       runnable examples
 ├── tests/          unit, live-server, fuzz, client, interop and Autobahn suites
 ├── bench/          HTTP and WebSocket benchmarks

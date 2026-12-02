@@ -3,9 +3,15 @@ package openssl
 import "core:c"
 import "core:c/libc"
 
-// Links the system OpenSSL, 3.x or later (4.x has every function used here). macOS and Linux
-// only. Where it isn't on the linker's path (Homebrew keeps it in its own prefix), the app's
-// build adds it: -extra-linker-flags:"-L$(brew --prefix openssl)/lib".
+/*
+The system's OpenSSL as odin-http's TLS engine: importing this package (`import _ "odin-http/openssl"`)
+is what enables HTTPS in the server, https:// in the client and wss:// in the WebSocket client.
+Programs that don't import it don't link OpenSSL.
+
+Links OpenSSL 3.x or later (4.x has every function used here). macOS and Linux only. Where it isn't
+on the linker's path (Homebrew keeps it in its own prefix), the app's build adds it:
+-extra-linker-flags:"-L$(brew --prefix openssl)/lib".
+*/
 foreign import lib {
 	"system:ssl",
 	"system:crypto",
@@ -103,6 +109,8 @@ foreign lib {
 	BIO_write :: proc(b: ^BIO, data: [^]byte, dlen: c.int) -> c.int ---
 	BIO_ctrl_pending :: proc(b: ^BIO) -> c.size_t ---
 	SSL_set_bio :: proc(ssl: ^SSL, rbio, wbio: ^BIO) ---
+	SSL_get_rbio :: proc(ssl: ^SSL) -> ^BIO ---
+	SSL_get_wbio :: proc(ssl: ^SSL) -> ^BIO ---
 	SSL_set_connect_state :: proc(ssl: ^SSL) ---
 	SSL_do_handshake :: proc(ssl: ^SSL) -> c.int ---
 	SSL_shutdown :: proc(ssl: ^SSL) -> c.int ---

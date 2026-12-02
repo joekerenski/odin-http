@@ -12,6 +12,8 @@ import "core:strconv"
 import "core:strings"
 
 import http "lib:http"
+// The TLS engine, for -define:TLS_CERT=... runs.
+import _ "lib:http/openssl"
 
 BIG: string
 

@@ -16,7 +16,6 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
-import "openssl"
 
 Server_Opts :: struct {
 	// Whether the server should accept every request that sends a "Expect: 100-continue" header automatically.
@@ -783,7 +782,7 @@ on_accept :: proc(op: ^nbio.Operation, server: ^Server) {
 	if server.tls.enabled {
 		c.tls = tls_conn_new(c)
 		if c.tls == nil {
-			log.errorf("TLS: could not set up connection %i: %s", c.socket, openssl.error_string())
+			log.errorf("TLS: could not set up connection %i: %s", c.socket, tls_engine.error_string())
 			net.close(c.socket)
 			free(c, server.conn_allocator)
 			sync.atomic_sub(&server.conn_count.raw, 1)

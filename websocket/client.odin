@@ -22,7 +22,6 @@ import "core:strings"
 import "core:time"
 
 import http ".."
-import "../openssl"
 
 Dial_Opts :: struct {
 	// Connection options; `check_origin` doesn't apply to clients.
@@ -46,8 +45,10 @@ Dial_Error :: enum u8 {
 	Invalid_URL,
 	// The host name could not be resolved (resolution is blocking).
 	Resolve_Failed,
-	// wss://: OpenSSL could not be set up, e.g. `tls_ca_file` couldn't be loaded.
+	// wss://: TLS could not be set up, e.g. `tls_ca_file` couldn't be loaded.
 	TLS_Setup_Failed,
+	// wss:// without a TLS engine: import one, e.g. `import _ "odin-http/openssl"`.
+	TLS_Unavailable,
 	// Called on a thread without an nbio event loop.
 	No_Event_Loop,
 }
@@ -85,16 +86,21 @@ dial :: proc(url: string, opts: Dial_Opts, callbacks: Callbacks, allocator := co
 	endpoint := ep4 if ep4 != {} else ep6
 	if endpoint == {} { return nil, .Resolve_Failed }
 
-	ctx: ^openssl.SSL_CTX
+	ctx: http.TLS_Context
 	if target.tls {
-		ctx = openssl.client_ctx(opts.tls_ca_file)
+		if http.tls_engine == nil {
+			log.errorf("websocket: wss://: %s", http.TLS_ENGINE_HINT)
+			return nil, .TLS_Unavailable
+		}
+		why: string
+		ctx, why = http.tls_engine.client_context(opts.tls_ca_file)
 		if ctx == nil {
-			log.warnf("websocket: TLS setup failed: %s", openssl.error_string())
+			log.warnf("websocket: TLS setup failed: %s", why)
 			return nil, .TLS_Setup_Failed
 		}
 	}
-	// The connection's SSL keeps its own reference.
-	defer if ctx != nil { openssl.SSL_CTX_free(ctx) }
+	// The connection's session keeps what it needs.
+	defer if ctx != nil { http.tls_engine.context_free(ctx) }
 
 	c = new(Conn, allocator)
 	conn_init(c, .Client, opts.opts, callbacks, allocator)

@@ -3,6 +3,8 @@ package client_example
 import "core:fmt"
 
 import "../../client"
+// The TLS engine, for https://.
+import _ "../../openssl"
 
 main :: proc() {
 	get()
