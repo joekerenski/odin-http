@@ -190,7 +190,6 @@ dir_resolve :: proc(base, target, request: string, allocator := context.temp_all
 
 // Sets the response to one that returns the JSON representation of the given value.
 respond_json :: proc(r: ^Response, v: any, status: Status = .OK, opt: json.Marshal_Options = {}, loc := #caller_location) -> (err: json.Marshal_Error) {
-	opt := opt
 
 	r.status = status
 	headers_set_content_type(&r.headers, mime_to_content_type(Mime_Type.Json))
@@ -203,7 +202,7 @@ respond_json :: proc(r: ^Response, v: any, status: Status = .OK, opt: json.Marsh
 	// Ends the body and sends the response.
 	defer io.close(rw.w)
 
-	if err = json.marshal_to_writer(rw.w, v, &opt); err != nil {
+	if err = json.marshal_to_writer(rw.w, v, opt); err != nil {
 		headers_set_close(&r.headers)
 		response_status(r, .Internal_Server_Error)
 	}

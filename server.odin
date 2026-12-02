@@ -278,6 +278,7 @@ _server_thread_init :: proc(s: ^Server, ttd: ^Server_Thread) {
 	}
 
 	td.event_loop = nbio.current_thread_event_loop()
+	response_mailbox_open(td.event_loop)
 
 	// Start keeping track of and caching the date for the required date header.
 	server_date_start(td)
@@ -426,6 +427,8 @@ _server_thread_shutdown :: proc(s: ^Server, loc := #caller_location) {
 
 	td.state = .Cleaning
 
+	// Before `nbio.run`: a drain queued until now runs in it, nothing is queued after.
+	response_mailbox_close(td.event_loop)
 	nbio.run()
 	{
 		sync.guard(&s.wake_mu)
@@ -1028,6 +1031,7 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 	request_init(&c.loop.req, allocator)
 	c.loop.req.tls = c.tls != nil
 	response_init(&c.loop.res, allocator)
+	c.loop.res._id = response_next_id()
 
 	// A fresh connection has `header_timeout` to send its first request, a keep-alive connection
 	// may wait `idle_timeout` for the next one.

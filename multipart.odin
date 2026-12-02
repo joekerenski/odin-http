@@ -179,14 +179,20 @@ multipart_parse :: proc(req: ^Request, body: Body, opts := Default_Multipart_Opt
 	boundary, ok := multipart_boundary(req.headers)
 	if !ok { return nil, Multipart_Parse_Error.Not_Multipart }
 
-	p: Multipart_Parser
-	multipart_parser_init(&p, boundary, opts, allocator)
-	multipart_parser_input(&p, transmute([]byte)body, true)
+	// On the heap, freed on return: the fields hold slices of the body and copies made with
+	// `allocator`, never of the parser. Content only comes from the parser's `carry` when an input
+	// ran out mid-delimiter, which ends a parse of one final input. The compiler can't see that
+	// through `multipart_parser_step` and warns about returning stack memory for a local parser.
+	p, alloc_err := new(Multipart_Parser, allocator)
+	if alloc_err != nil { return nil, io.Error.Unknown }
+	defer free(p, allocator)
+	multipart_parser_init(p, boundary, opts, allocator)
+	multipart_parser_input(p, transmute([]byte)body, true)
 
 	list := make([dynamic]Multipart_Field, allocator)
 	defer if err != nil { delete(list) }
 	for {
-		ev, data, perr := multipart_parser_step(&p)
+		ev, data, perr := multipart_parser_step(p)
 		switch ev {
 		case .Need_Input: unreachable()
 		case .Part:
