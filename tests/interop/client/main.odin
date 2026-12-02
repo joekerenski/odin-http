@@ -16,6 +16,7 @@ import "core:time"
 
 import "../../../client"
 import ws "../../../websocket"
+import _ "../../../openssl"
 
 ca_file: string
 failed: bool

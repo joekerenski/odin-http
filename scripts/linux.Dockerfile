@@ -3,7 +3,7 @@
 FROM ubuntu:24.04
 
 ARG LLVM_VERSION=22
-ARG ODIN_COMMIT=8412dc37a
+ARG ODIN_COMMIT=709b1cf51
 
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends ca-certificates wget gnupg lsb-release software-properties-common git make libssl-dev \

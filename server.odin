@@ -16,7 +16,6 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
-import "openssl"
 
 Server_Opts :: struct {
 	// Whether the server should accept every request that sends a "Expect: 100-continue" header automatically.
@@ -278,6 +277,7 @@ _server_thread_init :: proc(s: ^Server, ttd: ^Server_Thread) {
 	}
 
 	td.event_loop = nbio.current_thread_event_loop()
+	response_mailbox_open(td.event_loop)
 
 	// Start keeping track of and caching the date for the required date header.
 	server_date_start(td)
@@ -428,6 +428,8 @@ _server_thread_shutdown :: proc(s: ^Server, loc := #caller_location) {
 
 	td.state = .Cleaning
 
+	// Before `nbio.run`: a drain queued until now runs in it, nothing is queued after.
+	response_mailbox_close(td.event_loop)
 	nbio.run()
 	{
 		sync.guard(&s.wake_mu)
@@ -784,7 +786,7 @@ on_accept :: proc(op: ^nbio.Operation, server: ^Server) {
 	if server.tls.enabled {
 		c.tls = tls_conn_new(c)
 		if c.tls == nil {
-			log.errorf("TLS: could not set up connection %i: %s", c.socket, openssl.error_string())
+			log.errorf("TLS: could not set up connection %i: %s", c.socket, tls_engine.error_string())
 			net.close(c.socket)
 			free(c, server.conn_allocator)
 			sync.atomic_sub(&server.conn_count.raw, 1)
@@ -1032,6 +1034,7 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 	request_init(&c.loop.req, allocator)
 	c.loop.req.tls = c.tls != nil
 	response_init(&c.loop.res, allocator)
+	c.loop.res._id = response_next_id()
 
 	// A fresh connection has `header_timeout` to send its first request, a keep-alive connection
 	// may wait `idle_timeout` for the next one.

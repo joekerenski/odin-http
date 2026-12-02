@@ -22,6 +22,7 @@ import "core:time"
 
 import http "../../.."
 import ws "../../../websocket"
+import _ "../../../openssl"
 
 file_path: string
 

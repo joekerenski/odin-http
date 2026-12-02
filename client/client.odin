@@ -92,8 +92,10 @@ Error :: enum u8 {
 	Connect_Failed,
 	// `connect_timeout` or `timeout` passed.
 	Timeout,
-	// OpenSSL could not be set up, e.g. `tls_ca_file` couldn't be loaded.
+	// TLS could not be set up, e.g. `tls_ca_file` couldn't be loaded.
 	TLS_Setup_Failed,
+	// https:// without a TLS engine: import one, e.g. `import _ "odin-http/openssl"`.
+	TLS_Unavailable,
 	// The server's certificate isn't trusted or isn't for the host (the reason is logged at info level).
 	TLS_Verification_Failed,
 	TLS_Failed,

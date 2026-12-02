@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-ODIN_COMMIT=8412dc37a
+ODIN_COMMIT=709b1cf51
 BASE=odin-http-test:$ODIN_COMMIT
 IMAGE=odin-http-interop:$ODIN_COMMIT
 

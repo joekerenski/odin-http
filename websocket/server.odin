@@ -146,7 +146,7 @@ on_hijacked :: proc(user: rawptr, h: http.Hijacked, buffered: []byte, ok: bool) 
 	c._socket = h.socket
 	c._temp = http.hijacked_temp_allocator(h)
 	// An HTTPS server hands its TLS session over: reads and writes go through it from now on.
-	if h.tls.ssl != nil { tls_adopt(c, h.tls.ssl, h.tls.rbio, h.tls.wbio) }
+	if h.tls.session != nil { tls_adopt(c, h.tls.session) }
 	c._release = proc(c: ^Conn) {
 		tls_destroy(c)
 		http.hijacked_close(c._h)

@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-ODIN_COMMIT=8412dc37a
+ODIN_COMMIT=709b1cf51
 IMAGE=odin-http-test:$ODIN_COMMIT
 
 docker build -q --build-arg ODIN_COMMIT=$ODIN_COMMIT -t "$IMAGE" -f scripts/linux.Dockerfile scripts > /dev/null

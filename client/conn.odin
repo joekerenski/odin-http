@@ -12,7 +12,6 @@ import "core:sys/posix"
 import "core:time"
 
 import http ".."
-import "../openssl"
 
 // Ciphertext / plaintext read at once.
 READ_SIZE :: 32 * 1024
@@ -37,7 +36,7 @@ Conn :: struct {
 	tls_host:    string,
 	tls_is_ip:   bool,
 	tls_ca_file: string,
-	tls_ctx:     ^openssl.SSL_CTX,
+	tls_ctx:     http.TLS_Context,
 	port:        int,
 	// The pool's key for the origin, "" without keep-alive.
 	key:         string,
@@ -48,9 +47,8 @@ Conn :: struct {
 	// The request couldn't be (fully) written: the server may still have answered (e.g. 413).
 	send_failed: bool,
 
-	// TLS: ciphertext comes in through `cin` into `rbio`, goes out of `wbio` through `out`.
-	ssl:         ^openssl.SSL,
-	rbio, wbio:  ^openssl.BIO,
+	// TLS (`http.tls_engine`): ciphertext comes in through `cin`, goes out through `out`.
+	session:     http.TLS_Session,
 	cin:         []byte,
 	out:         [dynamic]byte,
 	// What to do once `out` is written.
@@ -226,9 +224,14 @@ connect :: proc(c: ^Conn) -> Error {
 	}
 
 	if c.tls && c.tls_ctx == nil {
-		c.tls_ctx = openssl.client_ctx(c.tls_ca_file)
+		if http.tls_engine == nil {
+			log.errorf("client: https://: %s", http.TLS_ENGINE_HINT)
+			return .TLS_Unavailable
+		}
+		why: string
+		c.tls_ctx, why = http.tls_engine.client_context(c.tls_ca_file)
 		if c.tls_ctx == nil {
-			log.warnf("client: TLS setup failed: %s", openssl.error_string())
+			log.warnf("client: TLS setup failed: %s", why)
 			return .TLS_Setup_Failed
 		}
 	}
@@ -242,13 +245,13 @@ connect :: proc(c: ^Conn) -> Error {
 adopt :: proc(c: ^Conn, ic: Idle_Conn) {
 	c.reused = true
 	c.socket = ic.socket
-	c.ssl, c.rbio, c.wbio = ic.ssl, ic.rbio, ic.wbio
-	if c.ssl != nil { c.cin = make([]byte, READ_SIZE, c.allocator) }
+	c.session = ic.session
+	if c.session != nil { c.cin = make([]byte, READ_SIZE, c.allocator) }
 }
 
 // Frees the request's state (not the connection's socket and TLS state, see `finish`).
 conn_free :: proc(c: ^Conn) {
-	if c.tls_ctx != nil { openssl.SSL_CTX_free(c.tls_ctx) }
+	if c.tls_ctx != nil { http.tls_engine.context_free(c.tls_ctx) }
 	if c.req_arena != nil {
 		virtual.arena_destroy(c.req_arena)
 		free(c.req_arena, c.allocator)
@@ -317,9 +320,8 @@ on_dialed :: proc(op: ^nbio.Operation, c: ^Conn) {
 		return
 	}
 
-	ok: bool
-	c.ssl, c.rbio, c.wbio, ok = openssl.client_ssl(c.tls_ctx, c.tls_host, c.tls_is_ip)
-	if !ok {
+	c.session = http.tls_engine.client_session(c.tls_ctx, c.tls_host, c.tls_is_ip)
+	if c.session == nil {
 		finish(c, .TLS_Setup_Failed)
 		return
 	}
@@ -330,29 +332,25 @@ on_dialed :: proc(op: ^nbio.Operation, c: ^Conn) {
 // --- TLS ---
 
 handshake :: proc(c: ^Conn) {
-	openssl.ERR_clear_error()
-	r := openssl.SSL_do_handshake(c.ssl)
-	openssl.drain_bio(c.wbio, &c.out)
+	res := http.tls_engine.handshake(c.session)
+	http.tls_engine.drain(c.session, &c.out)
 
 	// Write what the handshake produced first, then carry on.
 	if len(c.out) > 0 {
 		flush(c, handshake)
 		return
 	}
-	if r == 1 {
+	switch res {
+	case .Ok:
 		send_request(c)
-		return
-	}
-
-	switch openssl.SSL_get_error(c.ssl, r) {
-	case openssl.SSL_ERROR_WANT_READ:
+	case .Want_Read:
 		read_cipher(c, handshake)
-	case:
-		if why := openssl.verify_error(c.ssl); why != "" {
+	case .Closed, .Failed:
+		if why := http.tls_engine.verify_error(c.session); why != "" {
 			log.infof("client: certificate of %s rejected: %s", c.tls_host, why)
 			finish(c, .TLS_Verification_Failed)
 		} else {
-			log.infof("client: TLS handshake with %s failed: %s", c.tls_host, openssl.error_string())
+			log.infof("client: TLS handshake with %s failed: %s", c.tls_host, http.tls_engine.error_string())
 			finish(c, .TLS_Failed)
 		}
 	}
@@ -372,7 +370,7 @@ flush :: proc(c: ^Conn, next: proc(c: ^Conn)) {
 	}, all = true, timeout = io_timeout(c))
 }
 
-// Reads ciphertext into `rbio`, then calls `next`.
+// Reads ciphertext into the TLS session, then calls `next`.
 read_cipher :: proc(c: ^Conn, next: proc(c: ^Conn)) {
 	if expired(c) { finish(c, .Timeout); return }
 	c.after_flush = next
@@ -385,7 +383,7 @@ read_cipher :: proc(c: ^Conn, next: proc(c: ^Conn)) {
 			on_eof(c)
 			return
 		}
-		openssl.BIO_write(c.rbio, raw_data(c.cin), i32(op.recv.received))
+		http.tls_engine.feed(c.session, c.cin[:op.recv.received])
 		c.after_flush(c)
 	}, timeout = io_timeout(c))
 }
@@ -393,7 +391,7 @@ read_cipher :: proc(c: ^Conn, next: proc(c: ^Conn)) {
 // --- Request ---
 
 send_request :: proc(c: ^Conn) {
-	if c.ssl == nil {
+	if c.session == nil {
 		if expired(c) { finish(c, .Timeout); return }
 		nbio.send_poly(c.socket, {c.request}, c, proc(op: ^nbio.Operation, c: ^Conn) {
 			if op.send.err != nil {
@@ -405,16 +403,13 @@ send_request :: proc(c: ^Conn) {
 		return
 	}
 
-	openssl.ERR_clear_error()
-	if len(c.request) > 0 {
-		// Memory BIOs take everything at once.
-		if r := openssl.SSL_write(c.ssl, raw_data(c.request), i32(len(c.request))); int(r) != len(c.request) {
-			log.infof("client: TLS write failed: %s", openssl.error_string())
-			finish(c, .TLS_Failed)
-			return
-		}
+	// The engine takes everything at once.
+	if len(c.request) > 0 && http.tls_engine.write(c.session, c.request) != .Ok {
+		log.infof("client: TLS write failed: %s", http.tls_engine.error_string())
+		finish(c, .TLS_Failed)
+		return
 	}
-	openssl.drain_bio(c.wbio, &c.out)
+	http.tls_engine.drain(c.session, &c.out)
 	flush(c, after_head)
 }
 
@@ -495,7 +490,7 @@ send_part :: proc(c: ^Conn) {
 		part = c.src_buf[start:end]
 	}
 
-	if c.ssl == nil {
+	if c.session == nil {
 		nbio.send_poly(c.socket, {part}, c, proc(op: ^nbio.Operation, c: ^Conn) {
 			if op.send.err != nil {
 				on_send_error(c, op.send.err)
@@ -506,15 +501,12 @@ send_part :: proc(c: ^Conn) {
 		return
 	}
 
-	openssl.ERR_clear_error()
-	if len(part) > 0 {
-		if r := openssl.SSL_write(c.ssl, raw_data(part), i32(len(part))); int(r) != len(part) {
-			log.infof("client: TLS write failed: %s", openssl.error_string())
-			finish(c, .TLS_Failed)
-			return
-		}
+	if len(part) > 0 && http.tls_engine.write(c.session, part) != .Ok {
+		log.infof("client: TLS write failed: %s", http.tls_engine.error_string())
+		finish(c, .TLS_Failed)
+		return
 	}
-	openssl.drain_bio(c.wbio, &c.out)
+	http.tls_engine.drain(c.session, &c.out)
 	flush(c, part_sent)
 }
 
@@ -535,17 +527,15 @@ TLS, what arrived may also be just a session ticket, then sending carries on.
 */
 early_response :: proc(c: ^Conn) -> bool {
 	if !socket_readable(c.socket) { return false }
-	if c.ssl == nil {
+	if c.session == nil {
 		log.debug("client: response before the body was sent, stopping")
 		c.send_failed = true
 		read_response(c)
 		return true
 	}
 	read_cipher(c, proc(c: ^Conn) {
-		openssl.ERR_clear_error()
 		b: [1]byte
-		r := openssl.SSL_peek(c.ssl, &b[0], 1)
-		if r <= 0 && openssl.SSL_get_error(c.ssl, r) == openssl.SSL_ERROR_WANT_READ {
+		if _, res := http.tls_engine.peek(c.session, b[:]); res == .Want_Read {
 			log.debug("client: TLS records but no response while sending the body, carrying on")
 			send_part(c)
 			return
@@ -583,7 +573,7 @@ on_send_error :: proc(c: ^Conn, err: net.Send_Error) {
 // --- Response ---
 
 read_response :: proc(c: ^Conn) {
-	if c.ssl != nil {
+	if c.session != nil {
 		read_tls(c)
 		return
 	}
@@ -610,20 +600,17 @@ read_tls :: proc(c: ^Conn) {
 	spare := ([^]byte)(raw_data(c.buf))[len(c.buf):cap(c.buf)]
 	room := cap(c.buf) - len(c.buf)
 
-	openssl.ERR_clear_error()
 	n := 0
-	ssl_err: i32
+	res := http.TLS_Result.Ok
 	for n < room {
-		r := openssl.SSL_read(c.ssl, &spare[n], i32(min(room - n, int(max(i32)))))
-		if r <= 0 {
-			ssl_err = openssl.SSL_get_error(c.ssl, r)
-			break
-		}
-		n += int(r)
+		r: int
+		r, res = http.tls_engine.read(c.session, spare[n:room])
+		if res != .Ok { break }
+		n += r
 	}
 	if n > 0 { c.got_bytes = true }
-	// Reading can make OpenSSL answer (e.g. a key update): write that first.
-	if openssl.drain_bio(c.wbio, &c.out) > 0 && !c.send_failed {
+	// Reading can make the engine answer (e.g. a key update): write that first.
+	if http.tls_engine.drain(c.session, &c.out) > 0 && !c.send_failed {
 		if n > 0 { non_zero_resize(&c.buf, len(c.buf) + n) }
 		flush(c, proc(c: ^Conn) { feed(c) })
 		return
@@ -634,14 +621,15 @@ read_tls :: proc(c: ^Conn) {
 		return
 	}
 
-	switch ssl_err {
-	case openssl.SSL_ERROR_WANT_READ:
+	switch res {
+	case .Ok, .Want_Read:
+		// .Ok: unreachable, the buffer has room.
 		read_cipher(c, read_tls)
-	case openssl.SSL_ERROR_ZERO_RETURN:
+	case .Closed:
 		// The server's close_notify: the end of the stream.
 		on_eof(c)
-	case:
-		log.infof("client: TLS read failed: %s", openssl.error_string())
+	case .Failed:
+		log.infof("client: TLS read failed: %s", http.tls_engine.error_string())
 		finish(c, .TLS_Failed)
 	}
 }
@@ -718,9 +706,7 @@ finish_final :: proc(c: ^Conn, err: Error) {
 	if err == nil && reusable(c) {
 		pool_put(c.key, {
 			socket  = c.socket,
-			ssl     = c.ssl,
-			rbio    = c.rbio,
-			wbio    = c.wbio,
+			session = c.session,
 			expires = time.tick_add(time.tick_now(), c.opts.idle_timeout),
 		}, c.opts.max_idle_per_host)
 	} else {
@@ -799,12 +785,10 @@ follow_redirect :: proc(c: ^Conn, loc: string) {
 	if reusable(c) {
 		pool_put(c.key, {
 			socket  = c.socket,
-			ssl     = c.ssl,
-			rbio    = c.rbio,
-			wbio    = c.wbio,
+			session = c.session,
 			expires = time.tick_add(time.tick_now(), c.opts.idle_timeout),
 		}, c.opts.max_idle_per_host)
-		c.socket, c.ssl, c.rbio, c.wbio = 0, nil, nil, nil
+		c.socket, c.session = 0, nil
 	} else {
 		close_connection(c)
 	}
@@ -898,9 +882,9 @@ follow_redirect :: proc(c: ^Conn, loc: string) {
 }
 
 close_connection :: proc(c: ^Conn) {
-	if c.ssl != nil { openssl.SSL_free(c.ssl) }
+	if c.session != nil { http.tls_engine.session_free(c.session) }
 	if c.socket != 0 { net.close(c.socket) }
-	c.ssl, c.rbio, c.wbio, c.socket = nil, nil, nil, 0
+	c.session, c.socket = nil, 0
 }
 
 /*
@@ -912,7 +896,7 @@ reusable :: proc(c: ^Conn) -> bool {
 	p := &c.parser
 	if c.key == "" || c.send_failed || p.http10 || p.close_delimited || len(c.buf) > 0 { return false }
 	if conn, has := http.headers_get_unsafe(p.headers, "connection"); has && http.header_list_has_token(conn, "close") { return false }
-	if c.ssl != nil && (openssl.SSL_pending(c.ssl) > 0 || openssl.BIO_ctrl_pending(c.rbio) > 0) { return false }
+	if c.session != nil && http.tls_engine.buffered(c.session) { return false }
 	return true
 }
 

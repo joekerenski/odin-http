@@ -9,11 +9,10 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 
-import "openssl"
-
 /*
-TLS for the server (HTTPS), through the system's OpenSSL over memory BIOs: nbio moves the
-ciphertext, everything above `connection_recv`/`connection_send` is the same as for plain HTTP.
+TLS for the server (HTTPS), through the installed `TLS_Engine` (e.g. `import _ "odin-http/openssl"`)
+working on memory: nbio moves the ciphertext, everything above `connection_recv`/`connection_send` is
+the same as for plain HTTP.
 
 The certificate comes from files (e.g. what certbot or lego write); they are checked for changes
 every `reload_interval`, so a renewed certificate is used for new connections without a restart.
@@ -33,6 +32,8 @@ TLS_Error :: enum u8 {
 	None,
 	// The certificate or key couldn't be loaded or don't match (the reason is logged).
 	Setup_Failed,
+	// No TLS engine is installed, see `TLS_Engine`.
+	Unavailable,
 }
 
 // What `listen` and `listen_and_serve` can fail with.
@@ -47,7 +48,7 @@ Server_TLS :: struct {
 	mu:         sync.Mutex,
 	// New connections are created from this; existing ones keep a reference to the context they
 	// started with, so a reload doesn't affect them.
-	ctx:        ^openssl.SSL_CTX,
+	ctx:        TLS_Context,
 	cert_mtime: time.Time,
 	key_mtime:  time.Time,
 	// The Strict-Transport-Security value, "" for none.
@@ -60,8 +61,7 @@ TLS_READ_SIZE :: 32 * 1024
 
 @(private)
 TLS_Conn :: struct {
-	ssl:            ^openssl.SSL,
-	rbio, wbio:     ^openssl.BIO,
+	session:        TLS_Session,
 	cin:            []byte,
 	// Ciphertext waiting to be written, and the part being written.
 	out:            [dynamic]byte,
@@ -98,7 +98,11 @@ Recv_Done :: #type proc(c: ^Connection, received: int, status: Recv_Status)
 
 @(private)
 server_tls_init :: proc(s: ^Server, opts: TLS_Opts) -> TLS_Error {
-	ctx, why := openssl.server_ctx(opts.cert_file, opts.key_file)
+	if tls_engine == nil {
+		log.errorf("TLS: %s", TLS_ENGINE_HINT)
+		return .Unavailable
+	}
+	ctx, why := tls_engine.server_context(opts.cert_file, opts.key_file)
 	if ctx == nil {
 		log.errorf("TLS: %s", why)
 		return .Setup_Failed
@@ -118,7 +122,7 @@ server_tls_init :: proc(s: ^Server, opts: TLS_Opts) -> TLS_Error {
 @(private)
 server_tls_destroy :: proc(s: ^Server) {
 	if !s.tls.enabled { return }
-	openssl.SSL_CTX_free(s.tls.ctx)
+	tls_engine.context_free(s.tls.ctx)
 	delete(s.tls.hsts, s.conn_allocator)
 	s.tls = {}
 }
@@ -138,19 +142,19 @@ server_tls_reload :: proc(s: ^Server) {
 	cert, key := file_mtime(opts.cert_file), file_mtime(opts.key_file)
 	if cert == s.tls.cert_mtime && key == s.tls.key_mtime { return }
 	// Changed (or a file is missing, mid-rename): keep the old certificate until a load works.
-	ctx, why := openssl.server_ctx(opts.cert_file, opts.key_file)
+	ctx, why := tls_engine.server_context(opts.cert_file, opts.key_file)
 	if ctx == nil {
 		log.warnf("TLS: the certificate files changed but can't be loaded, keeping the current certificate: %s", why)
 		return
 	}
-	old: ^openssl.SSL_CTX
+	old: TLS_Context
 	{
 		sync.guard(&s.tls.mu)
 		old, s.tls.ctx = s.tls.ctx, ctx
 		s.tls.cert_mtime, s.tls.key_mtime = cert, key
 	}
 	// Connections still using the old context hold their own reference.
-	openssl.SSL_CTX_free(old)
+	tls_engine.context_free(old)
 	log.info("TLS: certificate reloaded")
 }
 
@@ -171,16 +175,14 @@ server_tls_reload_start :: proc(td: ^Server_Thread) {
 @(private)
 tls_conn_new :: proc(c: ^Connection) -> ^TLS_Conn {
 	s := c.server
-	ssl: ^openssl.SSL
-	rbio, wbio: ^openssl.BIO
-	ok: bool
+	session: TLS_Session
 	{
 		sync.guard(&s.tls.mu)
-		ssl, rbio, wbio, ok = openssl.server_ssl(s.tls.ctx)
+		session = tls_engine.server_session(s.tls.ctx)
 	}
-	if !ok { return nil }
+	if session == nil { return nil }
 	t := new(TLS_Conn, s.conn_allocator)
-	t^ = {ssl = ssl, rbio = rbio, wbio = wbio}
+	t^ = {session = session}
 	t.cin = make([]byte, TLS_READ_SIZE, s.conn_allocator)
 	t.out.allocator = s.conn_allocator
 	t.sending.allocator = s.conn_allocator
@@ -193,7 +195,7 @@ tls_conn_destroy :: proc(c: ^Connection) {
 	t := c.tls
 	if t == nil { return }
 	assert(!t.reading && !t.writing)
-	if t.ssl != nil { openssl.SSL_free(t.ssl) }
+	if t.session != nil { tls_engine.session_free(t.session) }
 	delete(t.cin, c.server.conn_allocator)
 	delete(t.out)
 	delete(t.sending)
@@ -244,25 +246,25 @@ tls_pump_recv :: proc(c: ^Connection) {
 	if t.recv_done == nil { return }
 
 	n := 0
-	ssl_err: i32 = openssl.SSL_ERROR_NONE
-	openssl.ERR_clear_error()
+	res := TLS_Result.Ok
 	for n < len(t.recv_buf) {
-		r := openssl.SSL_read(t.ssl, raw_data(t.recv_buf[n:]), i32(min(len(t.recv_buf) - n, int(max(i32)))))
-		if r <= 0 {
-			ssl_err = openssl.SSL_get_error(t.ssl, r)
-			break
-		}
-		n += int(r)
+		r: int
+		r, res = tls_engine.read(t.session, t.recv_buf[n:])
+		if res != .Ok { break }
+		n += r
 	}
-	// The handshake, session tickets and key updates make OpenSSL write while reading.
+	// The handshake, session tickets and key updates make the engine write while reading.
 	tls_flush(c)
 
 	if n > 0 {
 		tls_deliver(c, n, .Ok)
 		return
 	}
-	switch ssl_err {
-	case openssl.SSL_ERROR_WANT_READ:
+	switch res {
+	case .Ok:
+		// Unreachable: an empty buffer isn't read into.
+		tls_deliver(c, 0, .Ok)
+	case .Want_Read:
 		if t.failed {
 			tls_deliver(c, 0, .Failed)
 			return
@@ -271,11 +273,11 @@ tls_pump_recv :: proc(c: ^Connection) {
 		t.reading = true
 		// No timeout: the connection's read deadline is enforced by the sweeper (`server_sweep_conns`).
 		nbio.recv_poly(c.socket, {t.cin}, c, tls_on_cipher_recv)
-	case openssl.SSL_ERROR_ZERO_RETURN:
+	case .Closed:
 		tls_deliver(c, 0, .Closed)
-	case:
+	case .Failed:
 		// Usually a client that isn't speaking TLS (plain HTTP on the HTTPS port) or doesn't trust us.
-		log.debugf("TLS: connection %i failed: %s", c.socket, openssl.error_string())
+		log.debugf("TLS: connection %i failed: %s", c.socket, tls_engine.error_string())
 		t.failed = true
 		tls_deliver(c, 0, .Failed)
 	}
@@ -305,7 +307,7 @@ tls_on_cipher_recv :: proc(op: ^nbio.Operation, c: ^Connection) {
 		if t.recv_done != nil { tls_deliver(c, 0, status) }
 		return
 	}
-	openssl.BIO_write(t.rbio, raw_data(t.cin), i32(op.recv.received))
+	tls_engine.feed(t.session, t.cin[:op.recv.received])
 	tls_pump_recv(c)
 }
 
@@ -319,19 +321,14 @@ tls_send :: proc(c: ^Connection, buf: []byte, done: proc(c: ^Connection, ok: boo
 		done(c, false)
 		return
 	}
-	openssl.ERR_clear_error()
-	// Memory BIOs grow as needed, so the whole buffer is taken at once.
-	for rest := buf; len(rest) > 0; {
-		r := openssl.SSL_write(t.ssl, raw_data(rest), i32(min(len(rest), int(max(i32)))))
-		if r <= 0 {
-			log.debugf("TLS: write on connection %i failed: %s", c.socket, openssl.error_string())
-			t.failed = true
-			done(c, false)
-			return
-		}
-		rest = rest[r:]
+	// The engine works on memory, so the whole buffer is taken at once.
+	if tls_engine.write(t.session, buf) != .Ok {
+		log.debugf("TLS: write on connection %i failed: %s", c.socket, tls_engine.error_string())
+		t.failed = true
+		done(c, false)
+		return
 	}
-	t.queued += openssl.drain_bio(t.wbio, &t.out)
+	t.queued += tls_engine.drain(t.session, &t.out)
 	t.send_done, t.send_mark = done, t.queued
 	tls_flush(c)
 }
@@ -340,7 +337,7 @@ tls_send :: proc(c: ^Connection, buf: []byte, done: proc(c: ^Connection, ok: boo
 @(private)
 tls_flush :: proc(c: ^Connection) {
 	t := c.tls
-	t.queued += openssl.drain_bio(t.wbio, &t.out)
+	t.queued += tls_engine.drain(t.session, &t.out)
 	if t.writing || t.failed { return }
 	if len(t.out) == 0 {
 		if t.shutdown_after {
@@ -400,7 +397,7 @@ tls_close :: proc(c: ^Connection) {
 		net.shutdown(c.socket, .Send)
 		return
 	}
-	openssl.SSL_shutdown(t.ssl)
+	tls_engine.shutdown(t.session)
 	t.shutdown_after = true
 	tls_flush(c)
 }

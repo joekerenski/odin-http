@@ -1,5 +1,5 @@
-// The connection's transport: plain TCP, or TLS (wss://, client side) through OpenSSL over memory
-// BIOs, with nbio moving the ciphertext.
+// The connection's transport: plain TCP, or TLS (wss:// client side, and server connections hijacked
+// from an HTTPS server) through `http.tls_engine` working on memory, with nbio moving the ciphertext.
 package websocket
 
 import "core:log"
@@ -8,7 +8,7 @@ import "core:net"
 import "core:strings"
 import "core:time"
 
-import "../openssl"
+import http ".."
 
 @(private)
 IO_Error :: enum u8 {
@@ -30,10 +30,7 @@ TLS_READ_SIZE :: 32 * 1024
 
 @(private)
 Tls :: struct {
-	ssl:      ^openssl.SSL,
-	// Owned by `ssl`. Ciphertext from the peer goes into `rbio`, ciphertext for the peer comes out of `wbio`.
-	rbio:     ^openssl.BIO,
-	wbio:     ^openssl.BIO,
+	session:  http.TLS_Session,
 	cin:      []byte,
 	// Ciphertext waiting to be written, and the part being written.
 	out:      [dynamic]byte,
@@ -126,20 +123,21 @@ io_error_send :: proc(err: net.Send_Error) -> IO_Error {
 // --- TLS ---
 
 // Sets up TLS for a client connection to `host` (a name or an IP address, without brackets), with
-// a context from `openssl.client_ctx`.
+// a context from `http.tls_engine.client_context`.
 @(private)
-tls_init :: proc(c: ^Conn, ctx: ^openssl.SSL_CTX, host: string, is_ip: bool) -> bool {
-	ssl, rbio, wbio := openssl.client_ssl(ctx, host, is_ip) or_return
-	tls_adopt(c, ssl, rbio, wbio)
+tls_init :: proc(c: ^Conn, ctx: http.TLS_Context, host: string, is_ip: bool) -> bool {
+	session := http.tls_engine.client_session(ctx, host, is_ip)
+	if session == nil { return false }
+	tls_adopt(c, session)
 	return true
 }
 
 // Takes over an established TLS session (client: after `tls_init`; server: handed over by the
 // HTTP server's hijack), `c` owns and frees it from now on.
 @(private)
-tls_adopt :: proc(c: ^Conn, ssl: ^openssl.SSL, rbio, wbio: ^openssl.BIO) {
+tls_adopt :: proc(c: ^Conn, session: http.TLS_Session) {
 	t := new(Tls, c._allocator)
-	t.ssl, t.rbio, t.wbio = ssl, rbio, wbio
+	t.session = session
 	t.cin = make([]byte, TLS_READ_SIZE, c._allocator)
 	t.out.allocator = c._allocator
 	t.sending.allocator = c._allocator
@@ -151,7 +149,7 @@ tls_destroy :: proc(c: ^Conn) {
 	t := c._tls
 	if t == nil { return }
 	assert(!t.reading && !t.writing)
-	openssl.SSL_free(t.ssl)
+	http.tls_engine.session_free(t.session)
 	delete(t.cin, c._allocator)
 	delete(t.out)
 	delete(t.sending)
@@ -173,8 +171,7 @@ tls_handshake :: proc(c: ^Conn, done: proc(c: ^Conn, why: string)) {
 @(private)
 tls_handshake_step :: proc(c: ^Conn) {
 	t := c._tls
-	openssl.ERR_clear_error()
-	r := openssl.SSL_do_handshake(t.ssl)
+	res := http.tls_engine.handshake(t.session)
 	tls_drain(t)
 
 	// First write whatever the handshake produced.
@@ -195,13 +192,10 @@ tls_handshake_step :: proc(c: ^Conn) {
 		return
 	}
 
-	if r == 1 {
+	switch res {
+	case .Ok:
 		c._tls_handshake_done(c, "")
-		return
-	}
-
-	switch openssl.SSL_get_error(t.ssl, r) {
-	case openssl.SSL_ERROR_WANT_READ:
+	case .Want_Read:
 		t.reading = true
 		nbio.recv_poly(c._socket, {t.cin}, c, proc(op: ^nbio.Operation, c: ^Conn) {
 			t := c._tls
@@ -212,23 +206,23 @@ tls_handshake_step :: proc(c: ^Conn) {
 			case op.recv.err != nil, op.recv.received == 0:
 				c._tls_handshake_done(c, "TLS handshake: the server closed the connection")
 			case:
-				openssl.BIO_write(t.rbio, raw_data(t.cin), i32(op.recv.received))
+				http.tls_engine.feed(t.session, t.cin[:op.recv.received])
 				tls_handshake_step(c)
 			}
 		}, timeout = handshake_time_left(c))
-	case:
-		if v := openssl.verify_error(t.ssl); v != "" {
+	case .Closed, .Failed:
+		if v := http.tls_engine.verify_error(t.session); v != "" {
 			c._tls_handshake_done(c, strings.concatenate({"TLS: certificate verification failed: ", v}, context.temp_allocator))
 		} else {
-			c._tls_handshake_done(c, strings.concatenate({"TLS handshake failed: ", openssl.error_string()}, context.temp_allocator))
+			c._tls_handshake_done(c, strings.concatenate({"TLS handshake failed: ", http.tls_engine.error_string()}, context.temp_allocator))
 		}
 	}
 }
 
-// Moves the ciphertext OpenSSL produced to `out`.
+// Moves the ciphertext the engine produced to `out`.
 @(private)
 tls_drain :: proc(t: ^Tls) {
-	t.queued_total += openssl.drain_bio(t.wbio, &t.out)
+	t.queued_total += http.tls_engine.drain(t.session, &t.out)
 }
 
 // Decrypts what's available into the pending receive, reading more ciphertext when needed.
@@ -239,17 +233,14 @@ tls_pump_recv :: proc(c: ^Conn) {
 		if t.recv_done == nil { return }
 
 		n := 0
-		ssl_err: i32 = openssl.SSL_ERROR_NONE
-		openssl.ERR_clear_error()
+		res := http.TLS_Result.Ok
 		for n < len(t.recv_buf) {
-			r := openssl.SSL_read(t.ssl, raw_data(t.recv_buf[n:]), i32(min(len(t.recv_buf) - n, int(max(i32)))))
-			if r <= 0 {
-				ssl_err = openssl.SSL_get_error(t.ssl, r)
-				break
-			}
-			n += int(r)
+			r: int
+			r, res = http.tls_engine.read(t.session, t.recv_buf[n:])
+			if res != .Ok { break }
+			n += r
 		}
-		// Reading can make OpenSSL answer (e.g. a key update).
+		// Reading can make the engine answer (e.g. a key update).
 		tls_flush(c)
 
 		done := t.recv_done
@@ -259,8 +250,9 @@ tls_pump_recv :: proc(c: ^Conn) {
 			return
 		}
 
-		switch ssl_err {
-		case openssl.SSL_ERROR_WANT_READ:
+		switch res {
+		case .Ok, .Want_Read:
+			// .Ok: only with an empty buffer, which isn't read into.
 			if t.failed != .None {
 				t.recv_done, t.recv_buf = nil, nil
 				done(c, 0, t.failed)
@@ -270,12 +262,12 @@ tls_pump_recv :: proc(c: ^Conn) {
 			t.reading = true
 			nbio.recv_poly(c._socket, {t.cin}, c, tls_on_cipher_recv, timeout = t.recv_timeout)
 			return
-		case openssl.SSL_ERROR_ZERO_RETURN:
+		case .Closed:
 			t.recv_done, t.recv_buf = nil, nil
 			done(c, 0, .Closed)
 			return
-		case:
-			log.debugf("websocket: TLS read failed: %s", openssl.error_string())
+		case .Failed:
+			log.debugf("websocket: TLS read failed: %s", http.tls_engine.error_string())
 			t.failed = .Failed
 			t.recv_done, t.recv_buf = nil, nil
 			done(c, 0, .Failed)
@@ -315,7 +307,7 @@ tls_on_cipher_recv :: proc(op: ^nbio.Operation, c: ^Conn) {
 		return
 	}
 
-	openssl.BIO_write(t.rbio, raw_data(t.cin), i32(op.recv.received))
+	http.tls_engine.feed(t.session, t.cin[:op.recv.received])
 	tls_pump_recv(c)
 }
 
@@ -329,12 +321,11 @@ tls_send :: proc(c: ^Conn, bufs: [][]byte, timeout: time.Duration, done: Send_Do
 	}
 
 	total := 0
-	openssl.ERR_clear_error()
 	for b in bufs {
 		if len(b) == 0 { continue }
-		// Memory BIOs grow as needed, so the whole buffer is taken.
-		if r := openssl.SSL_write(t.ssl, raw_data(b), i32(len(b))); int(r) != len(b) {
-			log.debugf("websocket: TLS write failed: %s", openssl.error_string())
+		// The engine works on memory, so the whole buffer is taken.
+		if http.tls_engine.write(t.session, b) != .Ok {
+			log.debugf("websocket: TLS write failed: %s", http.tls_engine.error_string())
 			t.failed = .Failed
 			done(c, 0, .Failed)
 			return
