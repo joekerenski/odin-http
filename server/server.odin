@@ -280,7 +280,7 @@ serve :: proc(s: ^Server, h: Handler) -> (err: net.Network_Error) {
 
 	sync.wait(&s.threads_closed)
 
-	log.debug("server threads are done, shutting down")
+	log.info("shutdown: done")
 
 	net.shutdown(s.tcp_sock, .Both)
 	net.close(s.tcp_sock)
@@ -458,9 +458,10 @@ _server_thread_shutdown :: proc(s: ^Server, loc := #caller_location) {
 				log.debugf("shutdown: closing connection %i", sock)
 				// The connection waits for a request: shutting down the read side too ends that
 				// read, which would otherwise wait for a keep-alive client that stays quiet (and
-				// with it the event loop, which runs until no operation is pending).
+				// with it the event loop, which runs until no operation is pending). No response
+				// is in flight, so close without waiting `Conn_Close_Delay`.
 				net.shutdown(sock, .Both)
-				connection_close(conn)
+				connection_close(conn, immediate = true)
 			case .Closing:
 				log.debugf("shutdown: connection %i is closing", sock)
 				// Don't wait for a lingering client.
@@ -524,7 +525,7 @@ _server_thread_shutdown :: proc(s: ^Server, loc := #caller_location) {
 
 	td.state = .Closed
 
-	log.info("shutdown: done")
+	log.debug("shutdown: done")
 }
 
 @(private)
@@ -551,7 +552,7 @@ server_shutdown_on_interrupt :: proc(s: ^Server) {
 
 @(private)
 _server_watch_interrupts :: proc(td: ^Server_Thread) {
-	td.signal_timer = nbio.timeout_poly(100 * time.Millisecond, td, proc(_: ^nbio.Operation, td: ^Server_Thread) {
+	td.signal_timer = nbio.timeout_poly(25 * time.Millisecond, td, proc(_: ^nbio.Operation, td: ^Server_Thread) {
 		td.signal_timer = nil
 		if atomic_load(&interrupt_count) > 0 {
 			log.info("interrupt received, shutting down")
@@ -744,7 +745,7 @@ connection_send_bufs :: proc(c: ^Connection, bufs: [][]byte, done: proc(c: ^Conn
 }
 
 @(private)
-connection_close :: proc(c: ^Connection, loc := #caller_location) {
+connection_close :: proc(c: ^Connection, immediate := false, loc := #caller_location) {
 	assert_has_td(loc)
 
 	if c.state >= .Closing {
@@ -762,6 +763,16 @@ connection_close :: proc(c: ^Connection, loc := #caller_location) {
 		tls_close(c)
 	} else {
 		net.shutdown(c.socket, net.Shutdown_Manner.Send)
+	}
+
+	if immediate {
+		if !tls_busy(c) && c.recv_done == nil && c.send_done == nil && c.send_buf_count == 0 {
+			connection_finish_close(nil, c)
+		} else {
+			// Let the pending recv/TLS op observe the shutdown EOF on the next tick before closing the fd.
+			nbio.timeout_poly(1 * time.Millisecond, c, connection_finish_close)
+		}
+		return
 	}
 
 	/*
@@ -963,13 +974,13 @@ connection_destroy_abandoned :: proc(c: ^Connection) {
 	sync.atomic_sub(&server.conn_count.raw, 1)
 }
 
-// Closes the socket and frees the connection, once the TLS layer has nothing in flight.
+// Closes the socket and frees the connection, once all pending I/O has completed.
 @(private)
 connection_finish_close :: proc(_: ^nbio.Operation, c: ^Connection) {
-	if tls_busy(c) {
-		// Make the pending TLS operation fail (e.g. a close_notify the client doesn't read), then retry.
+	if tls_busy(c) || c.recv_done != nil || c.send_done != nil || c.send_buf_count > 0 {
+		// Make any pending I/O operation fail (e.g. an idle recv or a close_notify the client doesn't read), then retry.
 		net.shutdown(c.socket, .Both)
-		nbio.timeout_poly(20 * time.Millisecond, c, connection_finish_close)
+		nbio.timeout_poly(5 * time.Millisecond, c, connection_finish_close)
 		return
 	}
 	tls_conn_destroy(c)
