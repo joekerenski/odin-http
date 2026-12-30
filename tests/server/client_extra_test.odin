@@ -10,6 +10,7 @@ import zlib "vendor:zlib"
 
 import http "../.."
 import "../../client"
+import server "../../server"
 
 @(private="file")
 gzip_compress :: proc(data: []byte, allocator := context.temp_allocator) -> []byte {
@@ -41,57 +42,55 @@ client_redirects :: proc(t: ^testing.T) {
 	context.allocator = quarantine_allocator(&q)
 
 	// Target server (different origin / port) to verify cross-origin header & cookie stripping.
-	target_h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
-		auth, has_auth := http.headers_get_unsafe(req.headers, "authorization")
-		cookie, has_cookie := http.headers_get_unsafe(req.headers, "cookie")
-		rline := req.line.(http.Requestline)
-		http.respond_plain(res, fmt.tprintf("target method=%s auth=%v:%s cookie=%v:%s", http.method_string(rline.method), has_auth, auth, has_cookie, cookie))
+	target_h := server.handler(proc(req: ^server.Request, res: ^server.Response) {
+		auth, has_auth := http.headers_get(req.headers, "authorization")
+		cookie, has_cookie := http.headers_get(req.headers, "cookie")
+		server.respond_plain(res, fmt.tprintf("target method=%s auth=%v:%s cookie=%v:%s", http.method_string(req.method), has_auth, auth, has_cookie, cookie))
 	})
 	target_ts := server_start(t, target_h)
 	defer server_stop(target_ts)
 
 	target_port := target_ts.port
-	h := http.Handler{
+	h := server.Handler{
 		user_data = &target_port,
-		handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
+		handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
 			tport := (^int)(h.user_data)^
-			rline := req.line.(http.Requestline)
 			switch req.url.path {
 			case "/start":
-				http.headers_set_unsafe(&res.headers, "location", "step2?ok=1")
-				http.respond(res, http.Status.Found)
+				http.headers_set(&res.headers, "location", "step2?ok=1")
+				server.respond(res, http.Status.Found)
 			case "/step2":
-				http.headers_set_unsafe(&res.headers, "location", "/final")
-				http.respond(res, http.Status.Moved_Permanently)
+				http.headers_set(&res.headers, "location", "/final")
+				server.respond(res, http.Status.Moved_Permanently)
 			case "/final":
-				auth, _ := http.headers_get_unsafe(req.headers, "authorization")
-				cookie, _ := http.headers_get_unsafe(req.headers, "cookie")
-				http.respond_plain(res, fmt.tprintf("final method=%s auth=%s cookie=%s", http.method_string(rline.method), auth, cookie))
+				auth, _ := http.headers_get(req.headers, "authorization")
+				cookie, _ := http.headers_get(req.headers, "cookie")
+				server.respond_plain(res, fmt.tprintf("final method=%s auth=%s cookie=%s", http.method_string(req.method), auth, cookie))
 			case "/post-303":
-				http.body(req, -1, res, proc(res: rawptr, body: http.Body, err: http.Body_Error) {
-					res := (^http.Response)(res)
-					http.headers_set_unsafe(&res.headers, "location", "/final")
-					http.respond(res, http.Status.See_Other)
+				server.body(req, -1, res, proc(res: rawptr, body: server.Body, err: server.Body_Error) {
+					res := (^server.Response)(res)
+					http.headers_set(&res.headers, "location", "/final")
+					server.respond(res, http.Status.See_Other)
 				})
 			case "/post-307":
-				http.body(req, -1, res, proc(res: rawptr, body: http.Body, err: http.Body_Error) {
-					res := (^http.Response)(res)
-					http.headers_set_unsafe(&res.headers, "location", "/echo-body")
-					http.respond(res, http.Status.Temporary_Redirect)
+				server.body(req, -1, res, proc(res: rawptr, body: server.Body, err: server.Body_Error) {
+					res := (^server.Response)(res)
+					http.headers_set(&res.headers, "location", "/echo-body")
+					server.respond(res, http.Status.Temporary_Redirect)
 				})
 			case "/echo-body":
-				http.body(req, -1, res, proc(res: rawptr, body: http.Body, err: http.Body_Error) {
-					res := (^http.Response)(res)
-					http.respond_plain(res, fmt.tprintf("echo:%s", body))
+				server.body(req, -1, res, proc(res: rawptr, body: server.Body, err: server.Body_Error) {
+					res := (^server.Response)(res)
+					server.respond_plain(res, fmt.tprintf("echo:%s", body))
 				})
 			case "/cross":
-				http.headers_set_unsafe(&res.headers, "location", fmt.tprintf("http://127.0.0.1:%i/landed", tport))
-				http.respond(res, http.Status.Found)
+				http.headers_set(&res.headers, "location", fmt.tprintf("http://127.0.0.1:%i/landed", tport))
+				server.respond(res, http.Status.Found)
 			case "/loop":
-				http.headers_set_unsafe(&res.headers, "location", "/loop")
-				http.respond(res, http.Status.Found)
+				http.headers_set(&res.headers, "location", "/loop")
+				server.respond(res, http.Status.Found)
 			case:
-				http.respond(res, http.Status.Not_Found)
+				server.respond(res, http.Status.Not_Found)
 			}
 		},
 	}
@@ -194,20 +193,20 @@ client_gzip_decompression_live :: proc(t: ^testing.T) {
 	Ctx :: struct { payload: string, gz: []byte }
 	ctx := Ctx{payload, gz}
 
-	h := http.Handler{
+	h := server.Handler{
 		user_data = &ctx,
-		handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
+		handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
 			c := (^Ctx)(h.user_data)
-			ae, has_ae := http.headers_get_unsafe(req.headers, "accept-encoding")
+			ae, has_ae := http.headers_get(req.headers, "accept-encoding")
 			if has_ae && strings.contains(ae, "gzip") {
 				res.status = .OK
-				http.headers_set_unsafe(&res.headers, "content-encoding", "gzip")
+				http.headers_set(&res.headers, "content-encoding", "gzip")
 				http.headers_set_content_type(&res.headers, "text/plain")
-				http.body_set(res, c.gz)
-				http.respond(res)
+				server.body_set(res, c.gz)
+				server.respond(res)
 				return
 			}
-			http.respond_plain(res, "uncompressed")
+			server.respond_plain(res, "uncompressed")
 		},
 	}
 
@@ -219,7 +218,7 @@ client_gzip_decompression_live :: proc(t: ^testing.T) {
 	res, err := client.get(url)
 	defer client.response_destroy(&res)
 	testing.expectf(t, err == nil && res.status == .OK && res.body == payload, "err=%v len=%d", err, len(res.body))
-	testing.expect(t, !http.headers_has_unsafe(res.headers, "content-encoding"))
+	testing.expect(t, !http.headers_has(res.headers, "content-encoding"))
 
 	// Streaming also transparently decompresses gzip chunks.
 	sb := strings.builder_make(context.temp_allocator)

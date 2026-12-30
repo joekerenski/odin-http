@@ -1,4 +1,4 @@
-package http
+package server
 
 import "core:log"
 import "core:nbio"
@@ -9,10 +9,12 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 
+import http ".."
+
 /*
-TLS for the server (HTTPS), through the installed `TLS_Engine` (e.g. `import _ "odin-http/openssl"`)
-working on memory: nbio moves the ciphertext, everything above `connection_recv`/`connection_send` is
-the same as for plain HTTP.
+TLS for the server (HTTPS), through the installed `http.TLS_Engine` (e.g.
+`import _ "odin-http/openssl"`) working on memory: nbio moves the ciphertext, everything above
+`connection_recv`/`connection_send` is the same as for plain HTTP.
 
 The certificate comes from files (e.g. what certbot or lego write); they are checked for changes
 every `reload_interval`, so a renewed certificate is used for new connections without a restart.
@@ -32,7 +34,7 @@ TLS_Error :: enum u8 {
 	None,
 	// The certificate or key couldn't be loaded or don't match (the reason is logged).
 	Setup_Failed,
-	// No TLS engine is installed, see `TLS_Engine`.
+	// No TLS engine is installed, see `http.TLS_Engine`.
 	Unavailable,
 }
 
@@ -42,20 +44,20 @@ Listen_Error :: union #shared_nil {
 	TLS_Error,
 }
 
-@(private)
+@(private="package")
 File_Sig :: struct {
 	inode: u128,
 	size:  i64,
 	mtime: time.Time,
 }
 
-@(private)
+@(private="package")
 Server_TLS :: struct {
 	enabled:    bool,
 	mu:         sync.Mutex,
 	// New connections are created from this; existing ones keep a reference to the context they
 	// started with, so a reload doesn't affect them.
-	ctx:        TLS_Context,
+	ctx:        http.TLS_Context,
 	cert_sig:   File_Sig,
 	key_sig:    File_Sig,
 	// The Strict-Transport-Security value, "" for none.
@@ -63,12 +65,12 @@ Server_TLS :: struct {
 }
 
 // Ciphertext read at once.
-@(private)
+@(private="package")
 TLS_READ_SIZE :: 32 * 1024
 
-@(private)
+@(private="package")
 TLS_Conn :: struct {
-	session:        TLS_Session,
+	session:        http.TLS_Session,
 	cin:            []byte,
 	// Ciphertext waiting to be written, and the part being written.
 	out:            [dynamic]byte,
@@ -91,7 +93,7 @@ TLS_Conn :: struct {
 	written:        int,
 }
 
-@(private)
+@(private="package")
 Recv_Status :: enum u8 {
 	Ok,
 	// The peer closed the connection (or sent a TLS close_notify).
@@ -99,18 +101,18 @@ Recv_Status :: enum u8 {
 	Failed,
 }
 
-@(private)
+@(private="package")
 Recv_Done :: #type proc(c: ^Connection, received: int, status: Recv_Status)
 
 // --- Setup ---
 
-@(private)
+@(private="package")
 server_tls_init :: proc(s: ^Server, opts: TLS_Opts) -> TLS_Error {
-	if tls_engine == nil {
-		log.errorf("TLS: %s", TLS_ENGINE_HINT)
+	if http.tls_engine == nil {
+		log.errorf("TLS: %s", http.TLS_ENGINE_HINT)
 		return .Unavailable
 	}
-	ctx, why := tls_engine.server_context(opts.cert_file, opts.key_file)
+	ctx, why := http.tls_engine.server_context(opts.cert_file, opts.key_file)
 	if ctx == nil {
 		log.errorf("TLS: %s", why)
 		return .Setup_Failed
@@ -127,15 +129,15 @@ server_tls_init :: proc(s: ^Server, opts: TLS_Opts) -> TLS_Error {
 	return .None
 }
 
-@(private)
+@(private="package")
 server_tls_destroy :: proc(s: ^Server) {
 	if !s.tls.enabled { return }
-	tls_engine.context_free(s.tls.ctx)
+	http.tls_engine.context_free(s.tls.ctx)
 	delete(s.tls.hsts, s.conn_allocator)
 	s.tls = {}
 }
 
-@(private)
+@(private="package")
 file_sig :: proc(path: string) -> File_Sig {
 	fi, err := os.stat(path, context.temp_allocator)
 	if err != nil { return {} }
@@ -146,29 +148,29 @@ file_sig :: proc(path: string) -> File_Sig {
 // Checks the certificate files and loads them again when they changed. Runs on the first server
 // thread every `reload_interval`. Inode, size and mtime are compared so same-second atomic
 // replacements (the way certbot/lego rotate files) are noticed too.
-@(private)
+@(private="package")
 server_tls_reload :: proc(s: ^Server) {
 	opts := s.opts.tls.(TLS_Opts)
 	cert, key := file_sig(opts.cert_file), file_sig(opts.key_file)
 	if cert == s.tls.cert_sig && key == s.tls.key_sig { return }
 	// Changed (or a file is missing, mid-rename): keep the old certificate until a load works.
-	ctx, why := tls_engine.server_context(opts.cert_file, opts.key_file)
+	ctx, why := http.tls_engine.server_context(opts.cert_file, opts.key_file)
 	if ctx == nil {
 		log.warnf("TLS: the certificate files changed but can't be loaded, keeping the current certificate: %s", why)
 		return
 	}
-	old: TLS_Context
+	old: http.TLS_Context
 	{
 		sync.guard(&s.tls.mu)
 		old, s.tls.ctx = s.tls.ctx, ctx
 		s.tls.cert_sig, s.tls.key_sig = cert, key
 	}
 	// Connections still using the old context hold their own reference.
-	tls_engine.context_free(old)
+	http.tls_engine.context_free(old)
 	log.info("TLS: certificate reloaded")
 }
 
-@(private)
+@(private="package")
 server_tls_reload_start :: proc(td: ^Server_Thread) {
 	interval := td.server.opts.tls.(TLS_Opts).reload_interval
 	if interval < 0 { return }
@@ -182,13 +184,13 @@ server_tls_reload_start :: proc(td: ^Server_Thread) {
 }
 
 // TLS state for a new connection, nil when it couldn't be set up.
-@(private)
+@(private="package")
 tls_conn_new :: proc(c: ^Connection) -> ^TLS_Conn {
 	s := c.server
-	session: TLS_Session
+	session: http.TLS_Session
 	{
 		sync.guard(&s.tls.mu)
-		session = tls_engine.server_session(s.tls.ctx)
+		session = http.tls_engine.server_session(s.tls.ctx)
 	}
 	if session == nil { return nil }
 	t := new(TLS_Conn, s.conn_allocator)
@@ -200,12 +202,12 @@ tls_conn_new :: proc(c: ^Connection) -> ^TLS_Conn {
 }
 
 // Frees the connection's TLS state. Nothing may be in flight.
-@(private)
+@(private="package")
 tls_conn_destroy :: proc(c: ^Connection) {
 	t := c.tls
 	if t == nil { return }
 	assert(!t.reading && !t.writing)
-	if t.session != nil { tls_engine.session_free(t.session) }
+	if t.session != nil { http.tls_engine.session_free(t.session) }
 	delete(t.cin, c.server.conn_allocator)
 	delete(t.out)
 	delete(t.sending)
@@ -214,7 +216,7 @@ tls_conn_destroy :: proc(c: ^Connection) {
 }
 
 // Operations of the TLS layer still in flight.
-@(private)
+@(private="package")
 tls_busy :: proc(c: ^Connection) -> bool {
 	return c.tls != nil && (c.tls.reading || c.tls.writing)
 }
@@ -225,7 +227,7 @@ tls_busy :: proc(c: ^Connection) -> bool {
 Reads into `buf`. With TLS this decrypts what's already there first (OpenSSL may hold plaintext
 from an earlier read), so `done` can be called before this returns.
 */
-@(private)
+@(private="package")
 connection_recv :: proc(c: ^Connection, buf: []byte, done: Recv_Done) {
 	if c.tls != nil {
 		c.tls.recv_buf, c.tls.recv_done = buf, done
@@ -250,16 +252,16 @@ connection_recv :: proc(c: ^Connection, buf: []byte, done: Recv_Done) {
 	})
 }
 
-@(private)
+@(private="package")
 tls_pump_recv :: proc(c: ^Connection) {
 	t := c.tls
 	if t.recv_done == nil { return }
 
 	n := 0
-	res := TLS_Result.Ok
+	res := http.TLS_Result.Ok
 	for n < len(t.recv_buf) {
 		r: int
-		r, res = tls_engine.read(t.session, t.recv_buf[n:])
+		r, res = http.tls_engine.read(t.session, t.recv_buf[n:])
 		if res != .Ok { break }
 		n += r
 	}
@@ -287,13 +289,13 @@ tls_pump_recv :: proc(c: ^Connection) {
 		tls_deliver(c, 0, .Closed)
 	case .Failed:
 		// Usually a client that isn't speaking TLS (plain HTTP on the HTTPS port) or doesn't trust us.
-		log.debugf("TLS: connection %i failed: %s", c.socket, tls_engine.error_string())
+		log.debugf("TLS: connection %i failed: %s", c.socket, http.tls_engine.error_string())
 		t.failed = true
 		tls_deliver(c, 0, .Failed)
 	}
 }
 
-@(private)
+@(private="package")
 tls_deliver :: proc(c: ^Connection, n: int, status: Recv_Status) {
 	t := c.tls
 	done := t.recv_done
@@ -301,7 +303,7 @@ tls_deliver :: proc(c: ^Connection, n: int, status: Recv_Status) {
 	done(c, n, status)
 }
 
-@(private)
+@(private="package")
 tls_on_cipher_recv :: proc(op: ^nbio.Operation, c: ^Connection) {
 	t := c.tls
 	t.reading = false
@@ -312,36 +314,39 @@ tls_on_cipher_recv :: proc(op: ^nbio.Operation, c: ^Connection) {
 		if t.recv_done != nil { tls_deliver(c, 0, .Failed) }
 		return
 	}
-	tls_engine.feed(t.session, t.cin[:op.recv.received])
+	http.tls_engine.feed(t.session, t.cin[:op.recv.received])
 	tls_pump_recv(c)
 }
 
 // --- Writing ---
 
-@(private)
-tls_send :: proc(c: ^Connection, buf: []byte, done: proc(c: ^Connection, ok: bool)) {
+@(private="package")
+tls_send_bufs :: proc(c: ^Connection, bufs: [][]byte, done: proc(c: ^Connection, ok: bool)) {
 	t := c.tls
 	assert(t.send_done == nil, "a write is already in flight on this connection")
 	if t.failed {
 		done(c, false)
 		return
 	}
-	// The engine works on memory, so the whole buffer is taken at once.
-	if tls_engine.write(t.session, buf) != .Ok {
-		log.debugf("TLS: write on connection %i failed: %s", c.socket, tls_engine.error_string())
-		t.failed = true
-		done(c, false)
-		return
+	// The engine works on memory, so the whole buffers are taken at once.
+	for buf in bufs {
+		if len(buf) == 0 { continue }
+		if http.tls_engine.write(t.session, buf) != .Ok {
+			log.debugf("TLS: write on connection %i failed: %s", c.socket, http.tls_engine.error_string())
+			t.failed = true
+			done(c, false)
+			return
+		}
 	}
-	t.queued += tls_engine.drain(t.session, &t.out)
+	t.queued += http.tls_engine.drain(t.session, &t.out)
 	t.send_done, t.send_mark = done, t.queued
 	tls_flush(c)
 }
 
-@(private)
+@(private="package")
 TLS_BUF_SHRINK :: 64 * 1024
 
-@(private)
+@(private="package")
 tls_shrink_buf :: proc(buf: ^[dynamic]byte) {
 	if len(buf^) != 0 || cap(buf^) <= TLS_BUF_SHRINK { return }
 	allocator := buf.allocator
@@ -350,7 +355,7 @@ tls_shrink_buf :: proc(buf: ^[dynamic]byte) {
 	buf.allocator = allocator
 }
 
-@(private)
+@(private="package")
 tls_send_chunk :: proc(c: ^Connection) {
 	t := c.tls
 	wt := c.server.opts.write_timeout
@@ -361,10 +366,10 @@ tls_send_chunk :: proc(c: ^Connection) {
 // Writes the queued ciphertext, one partial-progress send at a time, in order. The write deadline
 // restarts for every chunk that the peer accepts, so a large transfer that keeps moving doesn't
 // time out as a whole.
-@(private)
+@(private="package")
 tls_flush :: proc(c: ^Connection) {
 	t := c.tls
-	t.queued += tls_engine.drain(t.session, &t.out)
+	t.queued += http.tls_engine.drain(t.session, &t.out)
 	if t.writing || t.failed { return }
 	if len(t.out) == 0 {
 		tls_shrink_buf(&t.sending)
@@ -382,7 +387,7 @@ tls_flush :: proc(c: ^Connection) {
 	tls_send_chunk(c)
 }
 
-@(private)
+@(private="package")
 tls_on_cipher_sent :: proc(op: ^nbio.Operation, c: ^Connection) {
 	t := c.tls
 	t.writing = false
@@ -420,6 +425,7 @@ tls_on_cipher_sent :: proc(op: ^nbio.Operation, c: ^Connection) {
 		return
 	}
 	t.sending_pos += sent
+	c.res_bytes_sent += sent
 	if t.sending_pos < len(t.sending) {
 		// Progress was made: send the rest with a fresh deadline.
 		t.writing = true
@@ -444,72 +450,14 @@ tls_on_cipher_sent :: proc(op: ^nbio.Operation, c: ^Connection) {
 Starts closing a TLS connection: the close_notify alert goes out after anything still queued, then
 the write side is shut down (like `net.shutdown(.Send)` for a plain connection).
 */
-@(private)
+@(private="package")
 tls_close :: proc(c: ^Connection) {
 	t := c.tls
 	if t.failed {
 		net.shutdown(c.socket, .Send)
 		return
 	}
-	tls_engine.shutdown(t.session)
+	http.tls_engine.shutdown(t.session)
 	t.shutdown_after = true
 	tls_flush(c)
-}
-
-// --- Helpers ---
-
-/*
-A handler for the plain HTTP port that sends every request to the same URL over HTTPS, with a 308
-(the method and body are kept). `https_port` is the port the HTTPS server listens on as seen by
-clients (left out of the URL when it's 443).
-*/
-redirect_to_https :: proc(https_port := 443) -> Handler {
-	return Handler{
-		user_data = rawptr(uintptr(https_port)),
-		handle = proc(h: ^Handler, req: ^Request, res: ^Response) {
-			port := int(uintptr(h.user_data))
-			host, has := headers_get_unsafe(req.headers, "host")
-			// The host without its port, an IPv6 literal with its brackets.
-			if has && len(host) > 0 && host[0] == '[' {
-				if end := strings.index_byte(host, ']'); end > 0 { host = host[:end + 1] } else { has = false }
-			} else if colon := strings.last_index_byte(host, ':'); colon >= 0 {
-				host = host[:colon]
-			}
-			if !has || !is_host_name(host) {
-				respond(res, Status.Bad_Request)
-				return
-			}
-
-			b := strings.builder_make(context.temp_allocator)
-			strings.write_string(&b, "https://")
-			strings.write_string(&b, host)
-			if port != 443 {
-				strings.write_byte(&b, ':')
-				strings.write_int(&b, port)
-			}
-			target := req.url.path
-			if target == "" || target[0] != '/' { target = "/" }
-			strings.write_string(&b, target)
-			if req.url.query != "" {
-				strings.write_byte(&b, '?')
-				strings.write_string(&b, req.url.query)
-			}
-			headers_set_unsafe(&res.headers, "location", strings.to_string(b))
-			respond(res, Status.Permanent_Redirect)
-		},
-	}
-}
-
-// Letters, digits, '-', '.', and an IPv6 literal in brackets.
-@(private)
-is_host_name :: proc(s: string) -> bool {
-	if len(s) == 0 { return false }
-	for i in 0 ..< len(s) {
-		switch s[i] {
-		case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '-', '.', '[', ']', ':':
-		case:
-			return false
-		}
-	}
-	return true
 }

@@ -8,13 +8,13 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-import http "../.."
 import "../../client"
+import server "../../server"
 
 @(private="file")
-stage1_port_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
-		http.respond_plain(res, fmt.tprint(req.client.port))
+stage1_port_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
+		server.respond_plain(res, fmt.tprint(req.client.port))
 	})
 }
 

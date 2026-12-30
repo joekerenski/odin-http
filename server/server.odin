@@ -1,4 +1,4 @@
-package http
+package server
 
 import "base:runtime"
 
@@ -16,6 +16,23 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 
+import http ".."
+
+
+@(private)
+Atomic :: struct($T: typeid) {
+	raw: T,
+}
+
+@(private)
+atomic_store :: #force_inline proc(a: ^Atomic($T), val: T) {
+	sync.atomic_store(&a.raw, val)
+}
+
+@(private)
+atomic_load :: #force_inline proc(a: ^Atomic($T)) -> T {
+	return sync.atomic_load(&a.raw)
+}
 
 Server_Opts :: struct {
 	// Whether the server should accept every request that sends a "Expect: 100-continue" header automatically.
@@ -573,8 +590,11 @@ Connection :: struct {
 	loop:           Loop,
 
 	// The in-flight write, see `connection_send`.
-	send_buf:       []byte,
+	send_bufs:      [4][]byte,
+	send_buf_count: int,
 	send_done:      proc(c: ^Connection, ok: bool),
+	// Response bytes accepted by the socket for the current request (for finish hooks).
+	res_bytes_sent: int,
 
 	// Deadlines of the pending read / write, zero for none. The thread's sweeper (`server_sweep`)
 	// shuts the socket down once one passes, which fails the pending operation, and sets the
@@ -608,28 +628,40 @@ Loop :: struct {
 	header_count:      int,
 }
 
-// Writes all of `buf` to the connection, failing if no progress is made for `write_timeout`.
-// Only one write can be in flight per connection.
-@(private)
+// Writes all of `bufs` to the connection, failing if no progress is made for `write_timeout`.
+// Only one write can be in flight per connection. Plain TCP uses one vectored send for all buffers.
+@(private="package")
 connection_send :: proc(c: ^Connection, buf: []byte, done: proc(c: ^Connection, ok: bool)) {
-	assert(c.send_done == nil, "a write is already in flight on this connection")
+	connection_send_bufs(c, {buf}, done)
+}
 
-	if len(buf) == 0 {
+@(private="package")
+connection_send_bufs :: proc(c: ^Connection, bufs: [][]byte, done: proc(c: ^Connection, ok: bool)) {
+	assert(c.send_done == nil && c.send_buf_count == 0, "a write is already in flight on this connection")
+
+	count := 0
+	for b in bufs {
+		if len(b) == 0 { continue }
+		assert(count < len(c.send_bufs), "too many buffers in connection_send_bufs")
+		c.send_bufs[count] = b
+		count += 1
+	}
+	if count == 0 {
 		done(c, true)
 		return
 	}
 	if c.tls != nil {
-		tls_send(c, buf, done)
+		tls_send_bufs(c, c.send_bufs[:count], done)
 		return
 	}
 
-	c.send_buf  = buf
+	c.send_buf_count = count
 	c.send_done = done
 
 	send :: proc(c: ^Connection) {
 		wt := c.server.opts.write_timeout
 		c.write_deadline = time.time_add(nbio.now(), wt) if wt > 0 else {}
-		nbio.send_poly(c.socket, {c.send_buf}, c, on_sent, all = false)
+		nbio.send_poly(c.socket, c.send_bufs[:c.send_buf_count], c, on_sent, all = false)
 	}
 	send(c)
 
@@ -643,13 +675,41 @@ connection_send :: proc(c: ^Connection, buf: []byte, done: proc(c: ^Connection, 
 			}
 			done := c.send_done
 			c.send_done = nil
-			c.send_buf  = nil
+			c.send_buf_count = 0
 			done(c, false)
 			return
 		}
 
-		c.send_buf = c.send_buf[op.send.sent:]
-		if len(c.send_buf) > 0 {
+		sent := op.send.sent
+		total := 0
+		for i in 0 ..< c.send_buf_count { total += len(c.send_bufs[i]) }
+		if sent <= 0 || sent > total {
+			done := c.send_done
+			c.send_done = nil
+			c.send_buf_count = 0
+			done(c, false)
+			return
+		}
+		c.res_bytes_sent += sent
+
+		remaining := sent
+		out_i := 0
+		for i in 0 ..< c.send_buf_count {
+			b := c.send_bufs[i]
+			if remaining >= len(b) {
+				remaining -= len(b)
+				continue
+			}
+			if remaining > 0 {
+				b = b[remaining:]
+				remaining = 0
+			}
+			c.send_bufs[out_i] = b
+			out_i += 1
+		}
+		c.send_buf_count = out_i
+
+		if c.send_buf_count > 0 {
 			send(c)
 			return
 		}
@@ -740,10 +800,10 @@ connection_linger_tls :: proc(c: ^Connection, until: time.Time) {
 			connection_linger_done(c)
 			return
 		}
-		tls_engine.feed(t.session, t.cin[:op.recv.received])
+		http.tls_engine.feed(t.session, t.cin[:op.recv.received])
 		discard: [4096]byte
 		for {
-			n, res := tls_engine.read(t.session, discard[:])
+			n, res := http.tls_engine.read(t.session, discard[:])
 			if n > 0 { continue }
 			if res == .Closed || res == .Failed {
 				connection_linger_done(c)
@@ -768,7 +828,7 @@ connection_linger_done :: proc(c: ^Connection) {
 @(private)
 connection_has_pending_io :: proc(c: ^Connection) -> bool {
 	if c.hijack != nil { return true }
-	if c.recv_done != nil || c.send_done != nil || c.send_buf != nil || c.lingering { return true }
+	if c.recv_done != nil || c.send_done != nil || c.send_buf_count > 0 || c.lingering { return true }
 	if c.continue_state != nil { return true }
 	if c.response_stream != nil && c.response_stream._sending { return true }
 	if t := c.tls; t != nil {
@@ -791,7 +851,12 @@ connection_destroy_abandoned :: proc(c: ^Connection) {
 	if s := c.response_stream; s != nil {
 		delete(s._out)
 		delete(s._inflight)
+		delete(s._scratch)
 		c.response_stream = nil
+	}
+	if file, has_file := c.loop.res._file.?; has_file {
+		nbio.close(file.handle)
+		c.loop.res._file = nil
 	}
 	tls_conn_destroy(c)
 	virtual.arena_destroy(&c.temp_allocator)
@@ -907,7 +972,7 @@ on_accept :: proc(op: ^nbio.Operation, server: ^Server) {
 	if server.tls.enabled {
 		c.tls = tls_conn_new(c)
 		if c.tls == nil {
-			log.errorf("TLS: could not set up connection %i: %s", c.socket, tls_engine.error_string())
+			log.errorf("TLS: could not set up connection %i: %s", c.socket, http.tls_engine.error_string())
 			net.close(c.socket)
 			free(c, server.conn_allocator)
 			sync.atomic_sub(&server.conn_count.raw, 1)
@@ -939,8 +1004,8 @@ conn_handle_reqs :: proc(c: ^Connection) {
 @(private)
 conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 	// Rejects the request with the given status and closes the connection after responding.
-	reject :: proc(l: ^Loop, status: Status) {
-		headers_set_close(&l.res.headers)
+	reject :: proc(l: ^Loop, status: http.Status) {
+		http.headers_set_close(&l.res.headers)
 		l.req._close_after = true
 		l.res.status = status
 		respond(&l.res)
@@ -957,7 +1022,9 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 				// received: tell the client.
 				if l.conn.scanner.end > l.conn.scanner.start {
 					log.info("request-line timed out")
-					l.req.line = Requestline{version = {1, 1}}
+					l.req.line = http.Requestline{version = {1, 1}}
+					l.req.version = {1, 1}
+					l.req.method = .Get
 					reject(l, .Request_Timeout)
 					return
 				}
@@ -969,7 +1036,9 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 				log.debug("TLS failed, closing")
 			} else if err == .Too_Long {
 				log.info("request-line too long")
-				l.req.line = Requestline{version = {1, 1}}
+				l.req.line = http.Requestline{version = {1, 1}}
+				l.req.version = {1, 1}
+				l.req.method = .Get
 				reject(l, .URI_Too_Long)
 				return
 			} else {
@@ -1006,7 +1075,9 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 			log.warnf("request scanning error: %v", err)
 			if err == .Too_Long {
 				// We can't know the version of a request we couldn't read, so answer as 1.1.
-				l.req.line = Requestline{version = {1, 1}}
+				l.req.line = http.Requestline{version = {1, 1}}
+				l.req.version = {1, 1}
+				l.req.method = .Get
 				reject(l, .URI_Too_Long)
 				return
 			}
@@ -1014,18 +1085,25 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 			return
 		}
 
-		rline, rerr := requestline_parse(token, context.temp_allocator)
+		rline, rerr := http.requestline_parse(token, context.temp_allocator)
 		switch rerr {
 		case .None:
 			l.req.line = rline
+			l.req.method = rline.method
+			l.req.version = rline.version
+			l.req.is_head = rline.method == .Head
 		case .Method_Not_Implemented:
 			log.infof("request-line %q invalid method", token)
-			l.req.line = Requestline{version = {1, 1}}
+			l.req.line = http.Requestline{version = {1, 1}}
+			l.req.version = {1, 1}
+			l.req.method = .Get
 			reject(l, .Not_Implemented)
 			return
 		case .Invalid_Version_Format, .Not_Enough_Fields, .Invalid_Method, .Invalid_Target:
 			log.infof("request-line %q invalid: %s", token, rerr)
-			l.req.line = Requestline{version = {1, 1}}
+			l.req.line = http.Requestline{version = {1, 1}}
+			l.req.version = {1, 1}
+			l.req.method = .Get
 			reject(l, .Bad_Request)
 			return
 		}
@@ -1034,12 +1112,15 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 		// minor version we support. Other major versions are not supported.
 		if rline.version.major != 1 {
 			log.infof("request http version not supported %v", rline.version)
-			l.req.line = Requestline{version = {1, 1}}
+			l.req.line = http.Requestline{version = {1, 1}}
+			l.req.version = {1, 1}
+			l.req.method = .Get
 			reject(l, .HTTP_Version_Not_Supported)
 			return
 		}
 		if rline.version.minor > 1 {
-			(&l.req.line.(Requestline)).version.minor = 1
+			l.req.line.version.minor = 1
+			l.req.version.minor = 1
 		}
 
 		// RFC 9112 3.2: origin-form ("/path?query") is what clients send to servers; absolute-form
@@ -1054,7 +1135,7 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 		case rline.method == .Connect:             target_ok = true
 		case:
 			scheme_end := strings.index(target, "://")
-			target_ok = scheme_end > 0 && (ascii_equal_fold(target[:scheme_end], "http") || ascii_equal_fold(target[:scheme_end], "https"))
+			target_ok = scheme_end > 0 && (http.ascii_equal_fold(target[:scheme_end], "http") || http.ascii_equal_fold(target[:scheme_end], "https"))
 		}
 		if !target_ok {
 			log.infof("request-target %q invalid for %v", target, rline.method)
@@ -1062,7 +1143,7 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 			return
 		}
 
-		l.req.url = url_parse(target)
+		l.req.url = http.url_parse(target)
 		if len(l.req.url.path) == 0 && target != "*" && rline.method != .Connect {
 			// "http://host" without a path means "/".
 			l.req.url.path = "/"
@@ -1107,7 +1188,7 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 			return
 		}
 
-		if _, ok := header_parse(&l.req.headers, token); !ok {
+		if _, ok := http.header_parse(&l.req.headers, token); !ok {
 			log.infof("header-line %q is invalid", token)
 			reject(l, .Bad_Request)
 			return
@@ -1133,7 +1214,7 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 		l.conn.scanner.deadline     = {}
 		l.conn.scanner.read_timeout = l.conn.server.opts.body_read_timeout
 
-		rline := &l.req.line.(Requestline)
+		rline := &l.req.line
 		// An options request with the "*" is a no-op/ping request to
 		// check for server capabilities and should not be sent to handlers.
 		if rline.method == .Options && rline.target.(string) == "*" {
@@ -1146,6 +1227,7 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 			l.req.is_head = rline.method == .Head
 			if l.req.is_head && l.conn.server.opts.redirect_head_to_get {
 				rline.method = .Get
+				l.req.method = .Get
 			}
 
 			l.conn.server.handler.handle(&l.conn.server.handler, &l.req, &l.res)
@@ -1221,8 +1303,11 @@ server_sweep_conns :: proc(td: ^Server_Thread) {
 
 // A buffer that will contain the date header for the current second.
 @(private)
+SERVER_DATE_LENGTH :: len("Fri, 05 Feb 2023 09:01:10 GMT")
+
+@(private)
 Server_Date :: struct {
-	buf: [DATE_LENGTH]byte,
+	buf: [SERVER_DATE_LENGTH]byte,
 }
 
 @(private)
@@ -1240,7 +1325,7 @@ server_date_update :: proc(_: ^nbio.Operation, td: ^Server_Thread) {
 
 	b: strings.Builder
 	b.buf = slice.into_dynamic(td.date.buf[:])
-	date_write(strings.to_writer(&b), time.now())
+	http.date_write(strings.to_writer(&b), time.now())
 }
 
 // The cached date of the calling server thread.
@@ -1248,4 +1333,61 @@ server_date_update :: proc(_: ^nbio.Operation, td: ^Server_Thread) {
 server_date :: proc(_: ^Server) -> string {
 	assert_has_td()
 	return string(td.date.buf[:])
+}
+
+
+/*
+A handler for the plain HTTP port that sends every request to the same URL over HTTPS, with a 308
+(the method and body are kept). `https_port` is the port the HTTPS server listens on as seen by
+clients (left out of the URL when it's 443).
+*/
+redirect_to_https :: proc(https_port := 443) -> Handler {
+	return Handler{
+		user_data = rawptr(uintptr(https_port)),
+		handle = proc(h: ^Handler, req: ^Request, res: ^Response) {
+			port := int(uintptr(h.user_data))
+			host, has := http.headers_get(req.headers, "host")
+			// The host without its port, an IPv6 literal with its brackets.
+			if has && len(host) > 0 && host[0] == '[' {
+				if end := strings.index_byte(host, ']'); end > 0 { host = host[:end + 1] } else { has = false }
+			} else if colon := strings.last_index_byte(host, ':'); colon >= 0 {
+				host = host[:colon]
+			}
+			if !has || !is_host_name(host) {
+				respond(res, http.Status.Bad_Request)
+				return
+			}
+
+			b := strings.builder_make(context.temp_allocator)
+			strings.write_string(&b, "https://")
+			strings.write_string(&b, host)
+			if port != 443 {
+				strings.write_byte(&b, ':')
+				strings.write_int(&b, port)
+			}
+			target := req.url.path
+			if target == "" || target[0] != '/' { target = "/" }
+			strings.write_string(&b, target)
+			if req.url.query != "" {
+				strings.write_byte(&b, '?')
+				strings.write_string(&b, req.url.query)
+			}
+			http.headers_set(&res.headers, "location", strings.to_string(b))
+			respond(res, http.Status.Permanent_Redirect)
+		},
+	}
+}
+
+// Letters, digits, '-', '.', and an IPv6 literal in brackets.
+@(private)
+is_host_name :: proc(s: string) -> bool {
+	if len(s) == 0 { return false }
+	for i in 0 ..< len(s) {
+		switch s[i] {
+		case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '-', '.', '[', ']', ':':
+		case:
+			return false
+		}
+	}
+	return true
 }

@@ -4,6 +4,7 @@ import "core:strings"
 import "core:testing"
 
 import http "../.."
+import server "../../server"
 
 // Many requests on one connection: every response must be framed exactly, in order.
 @(test)
@@ -161,13 +162,13 @@ host_rules :: proc(t: ^testing.T) {
 
 @(test)
 response_header_injection_dropped :: proc(t: ^testing.T) {
-	h := http.handler(proc(_: ^http.Request, res: ^http.Response) {
+	h := server.handler(proc(_: ^server.Request, res: ^server.Response) {
 		http.headers_set(&res.headers, "x-ok", "fine")
 		http.headers_set(&res.headers, "x-inject", "a\r\nInjected: 1")
 		http.headers_set(&res.headers, "x-cr", "a\rb")
 		http.headers_set(&res.headers, "bad name", "v")
 		http.headers_set(&res.headers, "x-nl\nInjected", "v")
-		http.respond_plain(res, "hello")
+		server.respond_plain(res, "hello")
 	})
 	ts := server_start(t, h)
 	defer server_stop(ts)

@@ -10,6 +10,8 @@ import "core:sync"
 import "core:testing"
 
 import http "../.."
+import server "../../server"
+import static "../../static"
 
 // A directory tree shared by the static file tests:
 //   <root>/secret.txt          outside the served dir
@@ -66,11 +68,11 @@ static_cleanup :: proc "contextless" () {
 	_ = os.remove_all(static_root)
 }
 
-static_handler :: proc() -> http.Handler {
+static_handler :: proc() -> server.Handler {
 	static_setup()
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		www, _ := filepath.join({static_root, "www"}, context.temp_allocator)
-		http.respond_dir(res, "/static", www, req.url.raw)
+		static.serve_dir(res, "/static", www, req.url.raw)
 	})
 }
 
@@ -92,7 +94,11 @@ static_files :: proc(t: ^testing.T) {
 	resp = roundtrip(ts, "GET /static/sub/ HTTP/1.1\r\nHost: x\r\n\r\n")
 	testing.expectf(t, status_of(resp) == 200 && strings.has_suffix(resp, "<p>index</p>"), "got %q", resp)
 
-	for path in ([]string{"/static/noindex/", "/static/sub", "/static/nope.txt", "/static/fifo"}) {
+	// A directory with an index redirects to its slash form.
+	resp = roundtrip(ts, "GET /static/sub HTTP/1.1\r\nHost: x\r\n\r\n")
+	testing.expectf(t, status_of(resp) == 301 && strings.contains(resp, "location: /static/sub/"), "sub: got %q", resp)
+
+	for path in ([]string{"/static/noindex/", "/static/nope.txt", "/static/fifo"}) {
 		resp = roundtrip(ts, fmt.tprintf("GET %s HTTP/1.1\r\nHost: x\r\n\r\n", path))
 		testing.expectf(t, status_of(resp) == 404, "%s: got %q", path, resp)
 	}
@@ -161,13 +167,13 @@ static_big_file_streams :: proc(t: ^testing.T) {
 @(test)
 static_file_preserves_content_type :: proc(t: ^testing.T) {
 	static_setup()
-	h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	h := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		path, _ := filepath.join({static_root, "www", "a.txt"}, context.temp_allocator)
 		http.headers_set(&res.headers, "Content-Type", "application/x-custom")
 		if req.url.path == "/override" {
-			http.respond_file(res, path, http.Mime_Type.Json)
+			static.serve_file(res, path, http.Mime_Type.Json)
 		} else {
-			http.respond_file(res, path)
+			static.serve_file(res, path)
 		}
 	})
 	ts := server_start(t, h)

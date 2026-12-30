@@ -1,10 +1,15 @@
-package http
+package server
+
+import "base:runtime"
 
 import "core:log"
 import "core:mem"
 import "core:mem/virtual"
 import "core:net"
+import "core:nbio"
 import "core:strconv"
+
+import http ".."
 
 // Default per-stream write queue limit before `response_stream_write` returns `.Queue_Full`.
 DEFAULT_RESPONSE_STREAM_BUFFER :: 256 * mem.Kilobyte
@@ -36,43 +41,48 @@ Response_Stream_Opts :: struct {
 	on_shutdown: proc(user_data: rawptr),
 }
 
+// SSE event payload for streaming helpers; same fields as `http.SSE_Write_Event`.
+SSE_Event :: http.SSE_Write_Event
+
 /*
 An incrementally streamed HTTP response (chunked transfer encoding on HTTP/1.1, close-delimited on
 HTTP/1.0).
 
-Unlike `Response_Writer` (which buffers the full response until `io.close`), `response_stream` sends
-the response heading immediately and flushes every `response_stream_write` to the socket as it is
-called, over plain TCP or TLS, with `write_timeout` enforced per send.
+Unlike buffered responses (`body_set` + `respond`), `response_stream` sends the response heading
+immediately and flushes every `response_stream_write` to the socket as it is called, over plain TCP
+or TLS, with `write_timeout` enforced per send.
 
-All operations (`response_stream`, `response_stream_write`, `response_stream_end`, and the SSE
-helpers) must run on the connection's event-loop thread. The handler must call `response_stream_end`
-exactly once — even after `on_error` or `on_shutdown` — and must not touch the stream afterwards.
+All connection-local operations (`response_stream`, `response_stream_write`, `response_stream_end`,
+and the SSE helpers) must run on the connection's event-loop thread. The handler must call
+`response_stream_end` exactly once — even after `on_error` or `on_shutdown` — and must not touch the
+stream afterwards. Cross-thread producers can use `Stream_Handle` and its `*_from_any_thread` APIs.
 */
 Response_Stream :: struct {
-	_conn:             ^Connection,
-	_max_buffer:       int,
-	_user_data:        rawptr,
-	_on_drain:         proc(user_data: rawptr),
-	_on_error:         proc(user_data: rawptr),
-	_on_shutdown:      proc(user_data: rawptr),
+	_conn:              ^Connection,
+	_id:                u64,
+	_max_buffer:        int,
+	_user_data:         rawptr,
+	_on_drain:          proc(user_data: rawptr),
+	_on_error:          proc(user_data: rawptr),
+	_on_shutdown:       proc(user_data: rawptr),
 
-	// Chunks queued for the next send, and the buffer currently handed to `connection_send`.
-	// Allocated from `server.conn_allocator` and reused via `clear` so long-lived streams don't
-	// grow `conn.temp_allocator`.
-	_out:              [dynamic]byte,
-	_inflight:         [dynamic]byte,
+	// Chunks queued for the next send, the buffer currently handed to `connection_send`, and a
+	// reusable scratch buffer for SSE formatting. Allocated from `server.conn_allocator`.
+	_out:               [dynamic]byte,
+	_inflight:          [dynamic]byte,
+	_scratch:           [dynamic]byte,
 
-	_chunked:          bool,
-	_is_head:          bool,
-	_bodyless:         bool,
+	_chunked:           bool,
+	_is_head:           bool,
+	_bodyless:          bool,
 	// A request body stream that was abandoned is still reading/discarding, or a 100-continue
 	// write is still in flight: the response can't be finished (and the connection cleaned up) yet.
-	_body_pending:     bool,
-	_close_after:      bool,
-	_sending:          bool,
-	_ended:            bool,
-	_failed:           bool,
-	_error_notified:   bool,
+	_body_pending:      bool,
+	_close_after:       bool,
+	_sending:           bool,
+	_ended:             bool,
+	_failed:            bool,
+	_error_notified:    bool,
 	_shutdown_notified: bool,
 }
 
@@ -82,13 +92,13 @@ is queued and sent immediately.
 */
 response_stream :: proc(
 	res: ^Response,
-	status: Status = .OK,
+	status: http.Status = .OK,
 	opts := Response_Stream_Opts{},
 	loc := #caller_location,
 ) -> ^Response_Stream {
 	assert_has_td(loc)
 	assert(!res.sent, "response has already been sent", loc)
-	assert(!res._heading_written, "response heading has already been written", loc)
+	assert(res._stream == nil, "response is already being streamed", loc)
 
 	conn := res._conn
 	req  := &conn.loop.req
@@ -96,11 +106,6 @@ response_stream :: proc(
 
 	res.sent = true
 	res.status = status
-
-	line := req.line.(Requestline)
-	http11 := line.version.major == 1 && line.version.minor >= 1
-	bodyless := req.is_head || response_status_bodyless(status)
-	chunked := http11 && !bodyless
 
 	s := new(Response_Stream, context.temp_allocator)
 	s^ = {
@@ -110,17 +115,28 @@ response_stream :: proc(
 		_on_drain    = opts.on_drain,
 		_on_error    = opts.on_error,
 		_on_shutdown = opts.on_shutdown,
-		_chunked     = chunked,
-		_is_head     = req.is_head,
-		_bodyless    = bodyless,
 	}
 	s._out.allocator      = conn.server.conn_allocator
 	s._inflight.allocator = conn.server.conn_allocator
+	s._scratch.allocator  = conn.server.conn_allocator
+	s._id = res._id
+
+	res._stream = s
+	conn.response_stream = s
+
+	response_run_before_send_hooks(res)
+	res._committed = true
+
+	http11 := req.line.version.major == 1 && req.line.version.minor >= 1
+	status_bodyless := http.status_is_bodyless(res.status)
+	bodyless := req.is_head || status_bodyless
+	chunked := http11 && !bodyless
+	s._chunked = chunked
+	s._is_head = req.is_head
+	s._bodyless = bodyless
 
 	// Abandon an active request body stream before starting the response; its read or discard can
 	// finish asynchronously, and the response waits for that before cleaning up the connection.
-	res._stream = s
-	conn.response_stream = s
 	if st := req._stream; st != nil && !st.finished {
 		s._body_pending = true
 		if !body_stream_abandon(st, res) {
@@ -136,41 +152,49 @@ response_stream :: proc(
 	close_after := response_must_close(req, res)
 	if !http11 {
 		close_after = true
-		headers_set_close(&res.headers)
+		http.headers_set_close(&res.headers)
 	}
 	// If the request has an unread body (or pending Expect: 100-continue), close after the stream
 	// instead of blocking stream startup to drain it (RFC 9112 9.3).
 	if req._framing != .None && req._body_ok == nil {
 		close_after = true
-		headers_set_close(&res.headers)
+		http.headers_set_close(&res.headers)
 	} else if req._expect_continue {
 		close_after = true
-		headers_set_close(&res.headers)
+		http.headers_set_close(&res.headers)
 	}
-	if s._close_after { close_after = true }
 
 	if close_after {
 		connection_set_state(conn, .Will_Close)
-		headers_set_close(&res.headers)
+		http.headers_set_close(&res.headers)
 	}
 	s._close_after = close_after
 
-	if response_status_bodyless(status) {
-		headers_delete_unsafe(&res.headers, "content-length")
+	if status_bodyless {
+		http.headers_delete(&res.headers, "content-length")
 	}
 	if bodyless {
 		// Bodyless responses (1xx, 204, 304) and HEAD never carry a chunked body.
-		headers_delete_unsafe(&res.headers, "transfer-encoding")
-	} else if chunked {
-		headers_delete_unsafe(&res.headers, "content-length")
-		if !headers_has_unsafe(res.headers, "transfer-encoding") {
-			headers_set_unsafe(&res.headers, "transfer-encoding", "chunked")
+		http.headers_delete(&res.headers, "transfer-encoding")
+		if status_bodyless {
+			http.headers_delete(&res.headers, "content-length")
 		}
+	} else if chunked {
+		http.headers_delete(&res.headers, "content-length")
+		http.headers_set(&res.headers, "transfer-encoding", "chunked")
+	} else {
+		// HTTP/1.0 close-delimited stream.
+		http.headers_delete(&res.headers, "content-length")
+		http.headers_delete(&res.headers, "transfer-encoding")
 	}
 
-	_response_write_heading(res, -1)
-
-	append(&s._out, ..res._buf.buf[:res._heading_len])
+	heading := response_build_heading(res, {
+		content_length           = -1,
+		keep_user_content_length = req.is_head && !status_bodyless,
+		chunked                  = chunked,
+		close                    = close_after,
+	})
+	append(&s._out, ..heading)
 	response_stream_flush(s)
 	return s
 }
@@ -229,37 +253,24 @@ response_stream_end :: proc(s: ^Response_Stream, loc := #caller_location) {
 
 // --- Server-Sent Events (WHATWG HTML 9.2) ---
 
-SSE_Event :: struct {
-	// Optional event type (`event: ...`). Must not contain CR, LF or NUL.
-	event:    string,
-	// Event payload (`data: ...`). Multi-line strings are split into multiple `data:` lines.
-	data:     string,
-	// Optional event ID (`id: ...`). Must not contain CR, LF or NUL.
-	id:       string,
-	// Optional client reconnection delay in milliseconds (`retry: ...`), omitted when <= 0.
-	retry_ms: int,
-}
-
 /*
 Starts a Server-Sent Events (`text/event-stream`) response stream. Sets `Content-Type:
 text/event-stream` and `Cache-Control: no-cache` unless the caller already set them.
 */
 sse_start :: proc(res: ^Response, opts := Response_Stream_Opts{}, loc := #caller_location) -> ^Response_Stream {
-	if !headers_has_unsafe(res.headers, "content-type") {
-		headers_set_unsafe(&res.headers, "content-type", "text/event-stream")
+	if !http.headers_has(res.headers, "content-type") {
+		http.headers_set_content_type(&res.headers, "text/event-stream")
 	}
-	if !headers_has_unsafe(res.headers, "cache-control") {
-		headers_set_unsafe(&res.headers, "cache-control", "no-cache")
+	if !http.headers_has(res.headers, "cache-control") {
+		http.headers_set(&res.headers, "cache-control", "no-cache")
 	}
-	if !headers_has_unsafe(res.headers, "x-accel-buffering") {
-		headers_set_unsafe(&res.headers, "x-accel-buffering", "no")
+	if !http.headers_has(res.headers, "x-accel-buffering") {
+		http.headers_set(&res.headers, "x-accel-buffering", "no")
 	}
 	return response_stream(res, .OK, opts, loc)
 }
 
-/*
-Formats and sends one Server-Sent Event without allocating per-event temporary memory.
-*/
+// Formats and sends one Server-Sent Event.
 sse_send :: proc(s: ^Response_Stream, ev: SSE_Event, loc := #caller_location) -> Response_Stream_Error {
 	assert_has_td(loc)
 	if s == nil || s._ended { return .Closed }
@@ -267,65 +278,24 @@ sse_send :: proc(s: ^Response_Stream, ev: SSE_Event, loc := #caller_location) ->
 	if !sse_field_valid(ev.event) || !sse_field_valid(ev.id) { return .Invalid_Event }
 	if s._bodyless { return .None }
 
-	retry_buf: [24]byte
-	retry_str: string
-	if ev.retry_ms > 0 {
-		retry_str = strconv.write_int(retry_buf[:], i64(ev.retry_ms), 10)
+	if err := http.sse_format_event_buf(&s._scratch, ev); err != nil {
+		return .Invalid_Event if err == .Invalid_Write else .Failed
 	}
-
-	// Compute the exact wire length so we can emit one chunk directly into `s._out`.
-	payload_len := 1 // trailing '\n'
-	if len(ev.event) > 0  { payload_len += len("event: ") + len(ev.event) + 1 }
-	if len(ev.id) > 0     { payload_len += len("id: ") + len(ev.id) + 1 }
-	if len(retry_str) > 0 { payload_len += len("retry: ") + len(retry_str) + 1 }
-	rest := ev.data
-	for {
-		line, next, more := sse_next_line(rest)
-		payload_len += len("data: ") + len(line) + 1
-		if !more { break }
-		rest = next
-	}
-
+	payload_len := len(s._scratch)
 	overhead := 22 if s._chunked else 0
 	if len(s._out) + payload_len + overhead > s._max_buffer {
 		return .Queue_Full
 	}
 
 	if s._chunked { write_chunk_header(&s._out, payload_len) }
-	if len(ev.event) > 0 {
-		append_str(&s._out, "event: ")
-		append_str(&s._out, ev.event)
-		append(&s._out, '\n')
-	}
-	if len(ev.id) > 0 {
-		append_str(&s._out, "id: ")
-		append_str(&s._out, ev.id)
-		append(&s._out, '\n')
-	}
-	if len(retry_str) > 0 {
-		append_str(&s._out, "retry: ")
-		append_str(&s._out, retry_str)
-		append(&s._out, '\n')
-	}
-	rest = ev.data
-	for {
-		line, next, more := sse_next_line(rest)
-		append_str(&s._out, "data: ")
-		append_str(&s._out, line)
-		append(&s._out, '\n')
-		if !more { break }
-		rest = next
-	}
-	append(&s._out, '\n')
+	append(&s._out, ..s._scratch[:])
 	if s._chunked { append(&s._out, '\r', '\n') }
 
 	response_stream_flush(s)
 	return .Failed if s._failed else .None
 }
 
-/*
-Sends an SSE comment (`: <text>\n\n`), useful as a keep-alive heartbeat on idle streams.
-*/
+// Sends an SSE comment (`: <text>\n\n`), useful as a keep-alive heartbeat on idle streams.
 sse_comment :: proc(s: ^Response_Stream, text := "", loc := #caller_location) -> Response_Stream_Error {
 	assert_has_td(loc)
 	if s == nil || s._ended { return .Closed }
@@ -333,34 +303,134 @@ sse_comment :: proc(s: ^Response_Stream, text := "", loc := #caller_location) ->
 	if !sse_field_valid(text) { return .Invalid_Event }
 	if s._bodyless { return .None }
 
-	payload_len := len(": ") + len(text) + 2
+	if err := http.sse_format_comment_buf(&s._scratch, text); err != nil {
+		return .Invalid_Event if err == .Invalid_Write else .Failed
+	}
+	payload_len := len(s._scratch)
 	overhead := 22 if s._chunked else 0
 	if len(s._out) + payload_len + overhead > s._max_buffer {
 		return .Queue_Full
 	}
 
 	if s._chunked { write_chunk_header(&s._out, payload_len) }
-	append_str(&s._out, ": ")
-	append_str(&s._out, text)
-	append(&s._out, '\n', '\n')
+	append(&s._out, ..s._scratch[:])
 	if s._chunked { append(&s._out, '\r', '\n') }
 
 	response_stream_flush(s)
 	return .Failed if s._failed else .None
 }
 
-// --- Internals ---
+// --- Cross-thread streaming ------------------------------------------------------------------------
 
-@(private="file")
-append_str :: #force_inline proc(buf: ^[dynamic]byte, s: string) {
-	append(buf, ..transmute([]byte)s)
+/*
+A reference to a response stream that can be used from any thread (e.g. a worker pool or a pubsub
+hub) to push data/SSE events or close the stream. Like `Response_Handle`, sends to a stream whose
+connection closed or whose server shut down are dropped safely.
+*/
+Stream_Handle :: struct {
+	loop:   ^nbio.Event_Loop,
+	socket: net.TCP_Socket,
+	id:     u64,
 }
+
+// Takes a handle to `s`, call it on the connection's thread (inside the handler or a callback).
+stream_handle :: proc(s: ^Response_Stream, loc := #caller_location) -> Stream_Handle {
+	assert_has_td(loc)
+	assert(s != nil, "stream_handle needs a stream", loc)
+	return {loop = td.event_loop, socket = s._conn.socket, id = s._id}
+}
+
+// Queues `data` to be written to the stream from any thread. The data is copied. Returns false if
+// the server loop/mailbox is gone or its mailbox is over `RESPONSE_MAILBOX_LIMIT`. True means
+// queued; a stream that already ended (or whose queue is full when drained) drops it.
+stream_send_from_any_thread :: proc(h: Stream_Handle, data: []byte) -> bool {
+	if len(data) == 0 { return true }
+	allocator := runtime.heap_allocator()
+	buf, err := make([]byte, len(data), allocator)
+	if err != nil { return false }
+	copy(buf, data)
+	return mailbox_enqueue(Mail{
+		kind   = .Stream_Send,
+		loop   = h.loop,
+		socket = h.socket,
+		id     = h.id,
+		data   = buf,
+	})
+}
+
+// Queues an SSE event to be sent on the stream from any thread. Strings are copied. Returns false
+// for an invalid event/id or when it can't be queued.
+stream_sse_from_any_thread :: proc(h: Stream_Handle, ev: SSE_Event) -> bool {
+	if !sse_field_valid(ev.event) || !sse_field_valid(ev.id) { return false }
+	allocator := runtime.heap_allocator()
+	total := len(ev.event) + len(ev.data) + len(ev.id)
+	buf: []byte
+	if total > 0 {
+		alloc, err := make([]byte, total, allocator)
+		if err != nil { return false }
+		buf = alloc
+		copy(buf, ev.event)
+		copy(buf[len(ev.event):], ev.data)
+		copy(buf[len(ev.event) + len(ev.data):], ev.id)
+	}
+	copied := SSE_Event{
+		event    = string(buf[:len(ev.event)]),
+		data     = string(buf[len(ev.event):len(ev.event) + len(ev.data)]),
+		id       = string(buf[len(ev.event) + len(ev.data):total]),
+		retry_ms = ev.retry_ms,
+	}
+	return mailbox_enqueue(Mail{
+		kind   = .Stream_SSE,
+		loop   = h.loop,
+		socket = h.socket,
+		id     = h.id,
+		data   = buf,
+		sse    = copied,
+	})
+}
+
+// Queues the end of the stream from any thread. Returns true when queued.
+stream_close_from_any_thread :: proc(h: Stream_Handle) -> bool {
+	return mailbox_enqueue(Mail{
+		kind   = .Stream_Close,
+		loop   = h.loop,
+		socket = h.socket,
+		id     = h.id,
+	})
+}
+
+// Delivers cross-thread stream mail on the connection's event loop; implemented here and called by
+// the mailbox drain.
+@(private="package")
+stream_deliver :: proc(m: Mail) {
+	c := td.conns[m.socket] or_else nil
+	if c == nil || (c.state != .Active && c.state != .Will_Close) { return }
+	if c.loop.res._id != m.id { return }
+	s := c.response_stream
+	if s == nil || s._ended || s._failed { return }
+	context.temp_allocator = virtual.arena_allocator(&c.temp_allocator)
+	switch m.kind {
+	case .Stream_Send:
+		if response_stream_write(s, m.data) == .Queue_Full {
+			log.debugf("stream_send_from_any_thread: stream queue full on connection %i, chunk dropped", m.socket)
+		}
+	case .Stream_SSE:
+		if sse_send(s, m.sse) == .Queue_Full {
+			log.debugf("stream_sse_from_any_thread: stream queue full on connection %i, event dropped", m.socket)
+		}
+	case .Stream_Close:
+		response_stream_end(s)
+	case .Response:
+	}
+}
+
+// --- Internals ---
 
 @(private="file")
 write_chunk_header :: proc(buf: ^[dynamic]byte, n: int) {
 	hex: [20]byte
 	s := strconv.write_int(hex[:], i64(n), 16)
-	append_str(buf, s)
+	append(buf, ..transmute([]byte)s)
 	append(buf, '\r', '\n')
 }
 
@@ -371,22 +441,6 @@ sse_field_valid :: proc(s: string) -> bool {
 		if c == '\r' || c == '\n' || c == 0 { return false }
 	}
 	return true
-}
-
-@(private="file")
-sse_next_line :: proc(s: string) -> (line, rest: string, more: bool) {
-	for i in 0 ..< len(s) {
-		if s[i] == '\r' {
-			if i + 1 < len(s) && s[i + 1] == '\n' {
-				return s[:i], s[i + 2:], true
-			}
-			return s[:i], s[i + 1:], true
-		}
-		if s[i] == '\n' {
-			return s[:i], s[i + 1:], true
-		}
-	}
-	return s, "", false
 }
 
 @(private="file")
@@ -470,13 +524,14 @@ response_stream_finish :: proc(s: ^Response_Stream) {
 	ok := !s._failed && !s._close_after
 	delete(s._out)
 	delete(s._inflight)
+	delete(s._scratch)
 	conn.response_stream = nil
 	if conn.loop.res._stream == s { conn.loop.res._stream = nil }
 	on_response_sent(conn, ok)
 }
 
 // Called when an abandoned request body stream finished reading/discarding.
-@(private)
+@(private="package")
 response_stream_body_settled :: proc(s: ^Response_Stream) {
 	if s == nil { return }
 	s._body_pending = false
@@ -489,15 +544,15 @@ response_stream_body_settled :: proc(s: ^Response_Stream) {
 }
 
 // Called after an interim 100 Continue write completes; it was holding the connection's send slot.
-@(private)
+@(private="package")
 response_stream_continue_sent :: proc(c: ^Connection) {
-	s := c.loop.res._stream
+	s := c.response_stream
 	if s == nil { return }
 	response_stream_kick(s)
 }
 
 // Shutdown handling for active response streams, see `_server_thread_shutdown`.
-@(private)
+@(private="package")
 response_stream_on_shutdown :: proc(c: ^Connection, force: bool) {
 	s := c.response_stream
 	if s == nil { return }

@@ -10,12 +10,15 @@ import "core:thread"
 import "core:time"
 
 import http "../.."
+import middleware "../../middleware"
+import router "../../router"
+import server "../../server"
 
 @(private="file")
-test_noop_handler :: proc(_: ^http.Handler, _: ^http.Request, _: ^http.Response) {}
+test_noop_handler :: proc(_: ^server.Handler, _: ^server.Request, _: ^server.Response) {}
 
 @(private="file")
-test_noop := http.Handler{handle = test_noop_handler}
+test_noop := server.Handler{handle = test_noop_handler}
 
 @(test)
 router_destroy_is_leak_free_and_idempotent :: proc(t: ^testing.T) {
@@ -26,29 +29,31 @@ router_destroy_is_leak_free_and_idempotent :: proc(t: ^testing.T) {
 
 	before := context.allocator
 
-	r: http.Router
-	http.router_init(&r, alloc)
-	http.route_get(&r, "/users/:id/comments/:cid", test_noop)
-	http.route_get(&r, "/plain", test_noop)
-	http.route_post(&r, "/users/:id", test_noop)
-	http.route_get(&r, "/static/*path", test_noop)
-	http.route_add_pattern(&r, .Get, "/re/(.*)", test_noop)
-	http.route_all(&r, "/fallback/:name", test_noop)
-	http.route_all_pattern(&r, "/all/(.*)", test_noop)
+	context.allocator = alloc
+	defer context.allocator = before
 
-	route, params, ok := http.router_match(&r, .Get, "/users/42/comments/7")
+	r: router.Router
+	router.router_init(&r)
+	testing.expect(t, router.route_get(&r, "/users/:id/comments/:cid", test_noop) == .None)
+	testing.expect(t, router.route_get(&r, "/plain", test_noop) == .None)
+	testing.expect(t, router.route_post(&r, "/users/:id", test_noop) == .None)
+	testing.expect(t, router.route_get(&r, "/static/*path", test_noop) == .None)
+	testing.expect(t, router.route_all(&r, "/fallback/:name", test_noop) == .None)
+
+	route, params, ok := router.router_match(&r, .Get, "/users/42/comments/7", context.temp_allocator)
 	testing.expect(t, ok && route.pattern == "/users/:id/comments/:cid")
 	testing.expect(t, len(params) == 2 && params[0] == "42" && params[1] == "7")
 
-	http.router_destroy(&r)
+	router.router_destroy(&r)
+	context.allocator = before
 	testing.expect(t, context.allocator.data == before.data && context.allocator.procedure == before.procedure,
 		"router_destroy must not mutate the caller's context.allocator")
 	testing.expectf(t, len(track.allocation_map) == 0, "%v tracked allocations leaked after router_destroy", len(track.allocation_map))
 	testing.expect(t, len(track.bad_free_array) == 0)
-	testing.expect(t, r.routes == nil && r.all == nil)
+	testing.expect(t, r.methods[.Get] == nil && r.any_method == nil)
 
 	// Double-destroy is a no-op.
-	http.router_destroy(&r)
+	router.router_destroy(&r)
 	testing.expect(t, len(track.bad_free_array) == 0)
 }
 
@@ -76,48 +81,48 @@ rate_limit_reinit_does_not_leak_or_mutate_opts :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&track)
 	alloc := mem.tracking_allocator(&track)
 
-	opts := http.Rate_Limit_Opts{window = time.Second, max = 1}
-	data: http.Rate_Limit_Data
-	next := http.Handler{handle = test_noop_handler}
+	opts := middleware.Rate_Limit_Opts{window = time.Second, max = 1}
+	data: middleware.Rate_Limit_Data
+	next := server.Handler{handle = test_noop_handler}
 
-	_ = http.rate_limit(&data, &next, &opts, alloc)
+	_ = middleware.rate_limit(&data, &next, &opts, alloc)
 	testing.expectf(t, opts.max_clients == 0, "opts.max_clients was mutated to %v", opts.max_clients)
 	testing.expectf(t, data.max_clients == 100_000, "effective max_clients = %v", data.max_clients)
 
 	// Re-initializing must release the previous hits map and not mutate the caller's options.
-	_ = http.rate_limit(&data, &next, &opts, alloc)
+	_ = middleware.rate_limit(&data, &next, &opts, alloc)
 	testing.expect(t, opts.max_clients == 0)
 
-	http.rate_limit_destroy(&data)
-	http.rate_limit_destroy(&data)
+	middleware.rate_limit_destroy(&data)
+	middleware.rate_limit_destroy(&data)
 	testing.expectf(t, len(track.allocation_map) == 0, "%v tracked allocations leaked after rate_limit_destroy", len(track.allocation_map))
 	testing.expect(t, len(track.bad_free_array) == 0)
 }
 
 @(test)
 request_client_key_xff_scan :: proc(t: ^testing.T) {
-	req: http.Request
-	http.headers_init(&req.headers, context.allocator)
+	req: server.Request
+	server.request_init(&req, context.allocator)
 	defer delete(req.headers._kv)
 	req.client = net.Endpoint{address = net.parse_address("9.9.9.9")}
-	http.headers_set_unsafe(&req.headers, "x-forwarded-for", "1.2.3.4, 5.6.7.8, 2001:db8::1")
+	http.headers_set_lower(&req.headers, "x-forwarded-for", "1.2.3.4, 5.6.7.8, 2001:db8::1")
 
-	key := http.request_client_key(&req, 1)
+	key := middleware.request_client_key(&req, 1)
 	ip6, is_ip6 := key.(net.IP6_Address)
 	testing.expect(t, is_ip6 && ip6 == net.IP6_Address{0x2001, 0x0db8, 0, 0, 0, 0, 0, 0})
 
-	key = http.request_client_key(&req, 2)
+	key = middleware.request_client_key(&req, 2)
 	ip4, is_ip4 := key.(net.IP4_Address)
 	testing.expect(t, is_ip4 && ip4 == net.IP4_Address{5, 6, 7, 8})
 
 	// Not enough X-Forwarded-For entries: fall back to the TCP peer.
-	key = http.request_client_key(&req, 4)
+	key = middleware.request_client_key(&req, 4)
 	ip4, is_ip4 = key.(net.IP4_Address)
 	testing.expect(t, is_ip4 && ip4 == net.IP4_Address{9, 9, 9, 9})
 
 	// Malformed entry: also falls back to the TCP peer.
-	http.headers_set_unsafe(&req.headers, "x-forwarded-for", "garbage, 1.2.3.4")
-	key = http.request_client_key(&req, 1)
+	http.headers_set_lower(&req.headers, "x-forwarded-for", "garbage, 1.2.3.4")
+	key = middleware.request_client_key(&req, 1)
 	ip4, is_ip4 = key.(net.IP4_Address)
 	testing.expect(t, is_ip4 && ip4 == net.IP4_Address{1, 2, 3, 4})
 
@@ -129,7 +134,7 @@ request_client_key_xff_scan :: proc(t: ^testing.T) {
 	before := track.total_allocation_count
 	saved := context.allocator
 	context.allocator = alloc
-	_ = http.request_client_key(&req, 2)
+	_ = middleware.request_client_key(&req, 2)
 	context.allocator = saved
 	testing.expectf(t, track.total_allocation_count == before, "request_client_key allocated %v times",
 		track.total_allocation_count - before)
@@ -246,29 +251,29 @@ mime_types_stage1_coverage :: proc(t: ^testing.T) {
 
 @(private="file")
 Allow_Server :: struct {
-	server:  http.Server,
-	handler: http.Handler,
+	srv:     server.Server,
+	handler: server.Handler,
 	port:    int,
 	ready:   sync.Sema,
 	thread:  ^thread.Thread,
 }
 
 @(private="file")
-allow_server_start :: proc(t: ^testing.T, handler: http.Handler) -> ^Allow_Server {
+allow_server_start :: proc(t: ^testing.T, handler: server.Handler) -> ^Allow_Server {
 	s := new(Allow_Server)
 	s.handler = handler
 	s.thread = thread.create_and_start_with_poly_data(s, proc(s: ^Allow_Server) {
-		opts := http.Default_Server_Opts
+		opts := server.Default_Server_Opts
 		opts.thread_count = 1
-		err := http.listen(&s.server, {address = net.IP4_Loopback, port = 0}, opts)
+		err := server.listen(&s.srv, {address = net.IP4_Loopback, port = 0}, opts)
 		if err != nil {
 			sync.sema_post(&s.ready)
 			return
 		}
-		ep, _ := net.bound_endpoint(s.server.tcp_sock)
+		ep, _ := net.bound_endpoint(s.srv.tcp_sock)
 		s.port = ep.port
 		sync.sema_post(&s.ready)
-		http.serve(&s.server, s.handler)
+		server.serve(&s.srv, s.handler)
 	}, context)
 	sync.sema_wait(&s.ready)
 	testing.expect(t, s.port != 0, "test server failed to listen")
@@ -278,7 +283,7 @@ allow_server_start :: proc(t: ^testing.T, handler: http.Handler) -> ^Allow_Serve
 @(private="file")
 allow_server_stop :: proc(s: ^Allow_Server) {
 	if s.port != 0 {
-		http.server_shutdown(&s.server)
+		server.server_shutdown(&s.srv)
 	}
 	thread.join(s.thread)
 	thread.destroy(s.thread)
@@ -314,16 +319,16 @@ allow_roundtrip :: proc(port: int, req: string) -> string {
 
 @(test)
 router_allow_header_is_canonical_and_includes_head :: proc(t: ^testing.T) {
-	r: http.Router
-	http.router_init(&r)
-	defer http.router_destroy(&r)
+	r: router.Router
+	router.router_init(&r)
+	defer router.router_destroy(&r)
 
-	http.route_get(&r, "/thing", test_noop)
-	http.route_post(&r, "/thing", test_noop)
-	http.route_put(&r, "/thing", test_noop)
-	http.route_delete(&r, "/other", test_noop)
+	testing.expect(t, router.route_get(&r, "/thing", test_noop) == .None)
+	testing.expect(t, router.route_post(&r, "/thing", test_noop) == .None)
+	testing.expect(t, router.route_put(&r, "/thing", test_noop) == .None)
+	testing.expect(t, router.route_delete(&r, "/other", test_noop) == .None)
 
-	ts := allow_server_start(t, http.router_handler(&r))
+	ts := allow_server_start(t, router.router_handler(&r))
 	defer allow_server_stop(ts)
 
 	resp := allow_roundtrip(ts.port, "DELETE /thing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")

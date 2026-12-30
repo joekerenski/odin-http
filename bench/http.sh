@@ -37,7 +37,7 @@ docker run --rm -e THREADS -e DEFINES --cpuset-cpus=0-3 --memory=2g --pids-limit
 	port=9200
 	for rev in $REVS; do
 		rm -rf /tmp/rev && mkdir -p /tmp/rev/http
-		if [ \"\$rev\" = . ]; then cp -r /src/*.odin /src/openssl /tmp/rev/http/; else git -C /src archive \"\$rev\" | tar -x -C /tmp/rev/http; fi
+		if [ \"\$rev\" = . ]; then cp -r /src/*.odin /src/server /src/client /src/openssl /src/websocket /src/router /src/middleware /src/static /src/multipart /tmp/rev/http/; else git -C /src archive \"\$rev\" | tar -x -C /tmp/rev/http; fi
 		# The bench server is always the current one (it only uses APIs every version has).
 		odin build bench/server -o:speed -collection:lib=/tmp/rev -define:THREADS=\${THREADS:-2} \${DEFINES:-} -out:/tmp/benchsrv 2>&1 | head -20
 		[ -x /tmp/benchsrv ] || { echo \"\$rev: build failed\"; continue; }

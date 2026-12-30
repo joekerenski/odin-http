@@ -6,6 +6,7 @@ import "core:strings"
 import "core:testing"
 
 import http "../.."
+import static "../../static"
 
 @(test)
 content_length :: proc(t: ^testing.T) {
@@ -215,7 +216,7 @@ dir_resolve :: proc(t: ^testing.T) {
 		{"/static", "www", "/other/a.txt", "", false},
 	}
 	for c in cases {
-		got, ok := http.dir_resolve(c.base, c.target, c.request, context.temp_allocator)
+		got, ok := static.dir_resolve(c.base, c.target, c.request, allocator = context.temp_allocator)
 		want, _ := filepath.clean(c.want, context.temp_allocator) // Native separators.
 		testing.expectf(t, ok == c.ok && (!ok || got == want), "dir_resolve(%q, %q, %q) = %q, %v; want %q, %v", c.base, c.target, c.request, got, ok, c.want, c.ok)
 	}
@@ -250,8 +251,10 @@ status_from_string_strict :: proc(t: ^testing.T) {
 	testing.expect(t, ok && s == .OK)
 	s, ok = http.status_from_string("404")
 	testing.expect(t, ok && s == .Not_Found)
+	s, ok = http.status_from_string("999")
+	testing.expect(t, ok && s == http.Status(999))
 
-	for bad in ([]string{"", "20", "2000", "2:0", "2a0", " 200", "200 ", "000", "-20", "+20", "999"}) {
+	for bad in ([]string{"", "20", "2000", "2:0", "2a0", " 200", "200 ", "000", "-20", "+20"}) {
 		_, ok = http.status_from_string(bad)
 		testing.expectf(t, !ok, "status_from_string(%q) should be rejected", bad)
 	}
@@ -303,14 +306,14 @@ header_parse_cookie_join_and_allocator_ownership :: proc(t: ^testing.T) {
 	testing.expect(t, ok && key == "cookie")
 	key, ok = http.header_parse(&h, "Cookie: b=2", val_alloc)
 	testing.expect(t, ok && key == "cookie")
-	cookie, has_cookie := http.headers_get_unsafe(h, "cookie")
+	cookie, has_cookie := http.headers_get(h, "cookie")
 	testing.expectf(t, has_cookie && cookie == "a=1; b=2", "cookies joined as %q", cookie)
 
 	key, ok = http.header_parse(&h, "X-Test: first", val_alloc)
 	testing.expect(t, ok && key == "x-test")
 	key, ok = http.header_parse(&h, "X-Test: second", val_alloc)
 	testing.expect(t, ok && key == "x-test")
-	combined, _ := http.headers_get_unsafe(h, "x-test")
+	combined, _ := http.headers_get(h, "x-test")
 	testing.expect_value(t, combined, "first, second")
 
 	key, ok = http.header_parse(&h, "Content-Length: 5", val_alloc)
@@ -354,7 +357,7 @@ etag_and_accept_encoding_and_headers_lookup :: proc(t: ^testing.T) {
 	h: http.Headers
 	http.headers_init(&h, context.allocator)
 	defer delete(h._kv)
-	http.headers_set_unsafe(&h, "content-type", "text/plain")
+	http.headers_set_lower(&h, "content-type", "text/plain")
 	v, ok := http.headers_get(h, "Content-Type")
 	testing.expect(t, ok && v == "text/plain")
 	testing.expect(t, http.headers_has(h, "CONTENT-TYPE"))

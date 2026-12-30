@@ -412,15 +412,15 @@ format_request :: proc(req: ^Request, t: Target, keep_alive := false, allocator 
 		}
 	}
 
-	if !http.headers_has_unsafe(req.headers, "host") {
+	if !http.headers_has_lower(req.headers, "host") {
 		strings.write_string(&sb, "host: ")
 		strings.write_string(&sb, t.host_header)
 		strings.write_string(&sb, "\r\n")
 	}
-	if !http.headers_has_unsafe(req.headers, "user-agent") {
+	if !http.headers_has_lower(req.headers, "user-agent") {
 		strings.write_string(&sb, "user-agent: odin-http\r\n")
 	}
-	if !http.headers_has_unsafe(req.headers, "accept") {
+	if !http.headers_has_lower(req.headers, "accept") {
 		strings.write_string(&sb, "accept: */*\r\n")
 	}
 	if accept_encoding {

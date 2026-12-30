@@ -33,9 +33,27 @@ background: struct {
 on_background_thread: bool
 
 // The background thread's original temp allocator, used by user callbacks on that thread (the
-// event loop itself uses `background.scratch`, cleared every tick).
+// event loop itself uses `background.scratch`, cleared every tick). It is cleared once no blocking
+// job is active, so temp allocations made by callbacks don't leak over the process's lifetime.
 @(private, thread_local)
 background_user_temp: mem.Allocator
+
+// Blocking jobs currently in flight on the background thread (only touched on that thread).
+@(private)
+background_active_jobs: int
+
+@(private)
+background_job_began :: proc() {
+	background_active_jobs += 1
+}
+
+@(private)
+background_job_ended :: proc() {
+	background_active_jobs -= 1
+	if background_active_jobs == 0 {
+		free_all(background_user_temp)
+	}
+}
 
 @(private)
 background_start :: proc() -> bool {
@@ -109,9 +127,11 @@ run_blocking :: proc(job: ^Job) -> (Response, Error) {
 		saved_logger := context.logger
 		defer context.logger = saved_logger
 		context.logger = job.logger
+		background_job_began()
 		done :: proc(res: Response, err: Error, user_data: rawptr) {
 			job := (^Job)(user_data)
 			job.res, job.err = res, err
+			background_job_ended()
 			sync.sema_post(&job.done)
 		}
 		err: Error
@@ -122,6 +142,7 @@ run_blocking :: proc(job: ^Job) -> (Response, Error) {
 		}
 		if err != nil {
 			job.err = err
+			background_job_ended()
 			sync.sema_post(&job.done)
 		}
 	}, l = loop)

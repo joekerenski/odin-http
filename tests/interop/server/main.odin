@@ -10,7 +10,6 @@ package interop_server
 import "core:crypto/sha2"
 import "core:encoding/hex"
 import "core:fmt"
-import "core:io"
 import "core:log"
 import "core:mem"
 import "core:net"
@@ -21,6 +20,11 @@ import "core:thread"
 import "core:time"
 
 import http "../../.."
+import "../../../middleware"
+import "../../../multipart"
+import "../../../router"
+import "../../../server"
+import "../../../static"
 import ws "../../../websocket"
 import _ "../../../openssl"
 
@@ -41,63 +45,63 @@ main :: proc() {
 	port, _ := strconv.parse_int(os.args[1])
 	file_path = os.args[2]
 
-	router: http.Router
-	http.router_init(&router)
+	r: router.Router
+	router.router_init(&r)
 
 	// Plain response.
-	http.route_get(&router, "/hello", http.handler(proc(_: ^http.Request, res: ^http.Response) {
-		http.respond_plain(res, "hello")
+	_ = router.route_get(&r, "/hello", server.handler(proc(_: ^server.Request, res: ^server.Response) {
+		server.respond_plain(res, "hello")
 	}))
 
 	// The request body (Content-Length or chunked, Expect: 100-continue honoured), back as is.
-	http.route_post(&router, "/echo", http.handler(proc(req: ^http.Request, res: ^http.Response) {
-		http.body(req, -1, res, proc(res: rawptr, body: http.Body, err: http.Body_Error) {
-			res := (^http.Response)(res)
+	_ = router.route_post(&r, "/echo", server.handler(proc(req: ^server.Request, res: ^server.Response) {
+		server.body(req, -1, res, proc(res: rawptr, body: server.Body, err: server.Body_Error) {
+			res := (^server.Response)(res)
 			if err != nil {
-				http.respond(res, http.body_error_status(err))
+				server.respond(res, server.body_error_status(err))
 				return
 			}
 			http.headers_set_content_type(&res.headers, "application/octet-stream")
-			http.body_set(res, body)
-			http.respond(res, http.Status.OK)
+			server.body_set(res, body)
+			server.respond(res, http.Status.OK)
 		})
 	}))
 
 	// The body streamed (body_stream): "<bytes> <sha256 hex>".
-	http.route_post(&router, "/upload", http.handler(proc(req: ^http.Request, res: ^http.Response) {
-		Up :: struct { req: ^http.Request, res: ^http.Response, n: int, sha: sha2.Context_256 }
+	_ = router.route_post(&r, "/upload", server.handler(proc(req: ^server.Request, res: ^server.Response) {
+		Up :: struct { req: ^server.Request, res: ^server.Response, n: int, sha: sha2.Context_256 }
 		up := new(Up, context.temp_allocator)
 		up^ = {req = req, res = res}
 		sha2.init_256(&up.sha)
-		http.body_stream(req, -1, up, proc(up: rawptr, data: []byte, done: bool, err: http.Body_Error) {
+		server.body_stream(req, -1, up, proc(up: rawptr, data: []byte, done: bool, err: server.Body_Error) {
 			up := (^Up)(up)
 			if err != nil {
-				http.respond(up.res, http.body_error_status(err))
+				server.respond(up.res, server.body_error_status(err))
 				return
 			}
 			up.n += len(data)
 			sha2.update(&up.sha, data)
 			if !done {
-				http.body_stream_next(up.req)
+				server.body_stream_next(up.req)
 				return
 			}
-			http.respond_plain(up.res, fmt.tprintf("%i %s", up.n, sha_hex(&up.sha)))
+			server.respond_plain(up.res, fmt.tprintf("%i %s", up.n, sha_hex(&up.sha)))
 		})
 	}))
 
 	// Rejects the upload after its first piece, 413.
-	http.route_post(&router, "/upload-reject", http.handler(proc(req: ^http.Request, res: ^http.Response) {
-		http.body_stream(req, -1, res, proc(res: rawptr, _: []byte, _: bool, err: http.Body_Error) {
-			http.respond((^http.Response)(res), http.Status.Payload_Too_Large)
+	_ = router.route_post(&r, "/upload-reject", server.handler(proc(req: ^server.Request, res: ^server.Response) {
+		server.body_stream(req, -1, res, proc(res: rawptr, _: []byte, _: bool, err: server.Body_Error) {
+			server.respond((^server.Response)(res), http.Status.Payload_Too_Large)
 		})
 	}))
 
 	// A multipart/form-data form, streamed: a line per part, "<name>|<filename>|<content type>|<bytes>|<sha256 hex>".
-	http.route_post(&router, "/form", http.handler(proc(req: ^http.Request, res: ^http.Response) {
-		Form :: struct { req: ^http.Request, res: ^http.Response, out: strings.Builder, n: int, sha: sha2.Context_256 }
+	_ = router.route_post(&r, "/form", server.handler(proc(req: ^server.Request, res: ^server.Response) {
+		Form :: struct { req: ^server.Request, res: ^server.Response, out: strings.Builder, n: int, sha: sha2.Context_256 }
 		f := new(Form, context.temp_allocator)
 		f^ = {req = req, res = res, out = strings.builder_make(context.temp_allocator)}
-		http.multipart_stream(req, -1, f, proc(f: rawptr, event: http.Multipart_Event, part: ^http.Multipart_Part, data: []byte, err: http.Multipart_Error) {
+		multipart.multipart_stream(req, -1, f, proc(f: rawptr, event: multipart.Multipart_Event, part: ^multipart.Multipart_Part, data: []byte, err: multipart.Multipart_Error) {
 			f := (^Form)(f)
 			switch event {
 			case .Part:
@@ -110,85 +114,87 @@ main :: proc() {
 				fmt.sbprintf(&f.out, "%s|%s|%s|%i|%s\n", part.name, part.filename, part.content_type, f.n, sha_hex(&f.sha))
 			case .Done:
 				if err != nil {
-					http.respond(f.res, http.multipart_error_status(err))
+					server.respond(f.res, multipart.multipart_error_status(err))
 				} else {
-					http.respond_plain(f.res, strings.to_string(f.out))
+					server.respond_plain(f.res, strings.to_string(f.out))
 				}
 				return
 			}
-			http.multipart_next(f.req)
+			multipart.multipart_next(f.req)
 		})
 	}))
 
 	// ?size=N bytes of a known pattern (byte i is i % 251).
-	http.route_get(&router, "/big", http.handler(proc(req: ^http.Request, res: ^http.Response) {
-		size, _ := strconv.parse_int(http.query_get(req.url, "size"))
+	_ = router.route_get(&r, "/big", server.handler(proc(req: ^server.Request, res: ^server.Response) {
+		size_str, _ := http.query_get(req.url, "size")
+		size, _ := strconv.parse_int(size_str)
 		size = clamp(size, 0, 64 * mem.Megabyte)
 		buf := make([]byte, size, context.temp_allocator)
 		for &b, i in buf { b = byte(i % 251) }
 		http.headers_set_content_type(&res.headers, "application/octet-stream")
-		http.body_set(res, buf)
-		http.respond(res, http.Status.OK)
+		server.body_set(res, buf)
+		server.respond(res, http.Status.OK)
 	}))
 
 	// ?n=N lines, sent with chunked Transfer-Encoding.
-	http.route_get(&router, "/stream", http.handler(proc(req: ^http.Request, res: ^http.Response) {
-		n, _ := strconv.parse_int(http.query_get(req.url, "n"))
-		buf: [512]byte
-		res.status = .OK // Before the writer, which writes the heading.
-		rw: http.Response_Writer
-		w := http.response_writer_init(&rw, res, buf[:])
+	_ = router.route_get(&r, "/stream", server.handler(proc(req: ^server.Request, res: ^server.Response) {
+		n_str, _ := http.query_get(req.url, "n")
+		n, _ := strconv.parse_int(n_str)
+		stream := server.response_stream(res, .OK, {max_buffer = 16 * mem.Megabyte})
+		line := strings.builder_make(context.temp_allocator)
 		for i in 0 ..< clamp(n, 0, 100_000) {
-			fmt.wprintf(w, "line %i\n", i)
+			strings.builder_reset(&line)
+			fmt.sbprintf(&line, "line %i\n", i)
+			server.response_stream_write_string(stream, strings.to_string(line))
 		}
-		io.close(w)
+		server.response_stream_end(stream)
 	}))
 
-	http.route_get(&router, "/file", http.handler(proc(_: ^http.Request, res: ^http.Response) {
-		http.respond_file(res, file_path)
+	_ = router.route_get(&r, "/file", server.handler(proc(_: ^server.Request, res: ^server.Response) {
+		static.serve_file(res, file_path)
 	}))
 
 	// The client address the server attributes the request to (what the rate limiter keys on),
 	// assuming one trusted proxy.
-	http.route_get(&router, "/whoami", http.handler(proc(req: ^http.Request, res: ^http.Response) {
-		http.respond_plain(res, net.to_string(http.request_client_key(req, 1), context.temp_allocator))
+	_ = router.route_get(&r, "/whoami", server.handler(proc(req: ^server.Request, res: ^server.Response) {
+		server.respond_plain(res, net.to_string(middleware.request_client_key(req, 1), context.temp_allocator))
 	}))
 
 	// 3 requests per client per minute, behind one proxy.
-	limited_inner := http.handler(proc(_: ^http.Request, res: ^http.Response) { http.respond_plain(res, "ok") })
-	limit_opts := http.Rate_Limit_Opts{window = time.Minute, max = 3, trusted_proxies = 1}
-	limit_data: http.Rate_Limit_Data
-	http.route_get(&router, "/limited", http.rate_limit(&limit_data, &limited_inner, &limit_opts))
+	limited_inner := server.handler(proc(_: ^server.Request, res: ^server.Response) { server.respond_plain(res, "ok") })
+	limit_opts := middleware.Rate_Limit_Opts{window = time.Minute, max = 3, trusted_proxies = 1}
+	limit_data: middleware.Rate_Limit_Data
+	_ = router.route_get(&r, "/limited", middleware.rate_limit(&limit_data, &limited_inner, &limit_opts))
 
 	// WebSocket echo, compression offered, the default (same origin) check.
-	http.route_get(&router, "/ws", http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	_ = router.route_get(&r, "/ws", server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		ws.upgrade(req, res, {compression = true, max_message_size = 16 * mem.Megabyte, send_queue_limit = 64 * mem.Megabyte}, {
 			on_message = proc(c: ^ws.Conn, kind: ws.Message_Kind, data: []byte) { ws.send(c, kind, data) },
 		})
 	}))
 
-	s: http.Server
-	http.server_shutdown_on_interrupt(&s)
-	opts := http.Default_Server_Opts
+	s: server.Server
+	server.server_shutdown_on_interrupt(&s)
+	opts := server.Default_Server_Opts
 	opts.thread_count = 2
 	opts.max_body_size = 32 * mem.Megabyte
 	// Shorter than Caddy's pool idle timeout (2 minutes), so the tests see the server closing pooled connections.
 	opts.idle_timeout = 2 * time.Second
 
-	handler := http.router_handler(&router)
+	handler := router.router_handler(&r)
 	if len(os.args) >= 6 {
 		tls_port, _ := strconv.parse_int(os.args[3])
 		tls_opts := opts
-		tls_opts.tls = http.TLS_Opts{cert_file = os.args[4], key_file = os.args[5], hsts_max_age = 24 * time.Hour}
-		TLS_Server :: struct { s: http.Server, handler: http.Handler, port: int, opts: http.Server_Opts }
+		tls_opts.tls = server.TLS_Opts{cert_file = os.args[4], key_file = os.args[5], hsts_max_age = 24 * time.Hour}
+		TLS_Server :: struct { s: server.Server, handler: server.Handler, port: int, opts: server.Server_Opts }
 		ts := new(TLS_Server)
 		ts^ = {handler = handler, port = tls_port, opts = tls_opts}
 		thread.create_and_start_with_poly_data(ts, proc(ts: ^TLS_Server) {
-			err := http.listen_and_serve(&ts.s, ts.handler, net.Endpoint{address = net.IP4_Loopback, port = ts.port}, ts.opts)
+			err := server.listen_and_serve(&ts.s, ts.handler, net.Endpoint{address = net.IP4_Loopback, port = ts.port}, ts.opts)
 			if err != nil { fmt.eprintln("listen (TLS):", err) }
 		}, context)
 	}
 
-	err := http.listen_and_serve(&s, handler, net.Endpoint{address = net.IP4_Loopback, port = port}, opts)
+	err := server.listen_and_serve(&s, handler, net.Endpoint{address = net.IP4_Loopback, port = port}, opts)
 	if err != nil { fmt.eprintln("listen:", err) }
 }

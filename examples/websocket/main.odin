@@ -9,7 +9,8 @@ import "core:log"
 import "core:net"
 import "core:sync"
 
-import http "../.."
+import router "../../router"
+import server "../../server"
 import ws "../../websocket"
 
 // The connected clients. Connections live on the server's threads; handles can be used from any.
@@ -29,15 +30,15 @@ msg.onkeydown = e => { if (e.key == "Enter") { sock.send(msg.value); msg.value =
 main :: proc() {
 	context.logger = log.create_console_logger(.Info)
 
-	router: http.Router
-	http.router_init(&router)
-	defer http.router_destroy(&router)
+	r: router.Router
+	router.router_init(&r)
+	defer router.router_destroy(&r)
 
-	http.route_get(&router, "/", http.handler(proc(_: ^http.Request, res: ^http.Response) {
-		http.respond_html(res, PAGE)
+	router.route_get(&r, "/", server.handler(proc(_: ^server.Request, res: ^server.Response) {
+		server.respond_html(res, PAGE)
 	}))
 
-	http.route_get(&router, "/chat", http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	router.route_get(&r, "/chat", server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		ws.upgrade(req, res, {compression = true}, {
 			on_open = proc(c: ^ws.Conn) {
 				sync.guard(&members.mu)
@@ -59,10 +60,10 @@ main :: proc() {
 		})
 	}))
 
-	s: http.Server
-	http.server_shutdown_on_interrupt(&s)
+	s: server.Server
+	server.server_shutdown_on_interrupt(&s)
 	log.info("listening on http://localhost:8080")
-	if err := http.listen_and_serve(&s, http.router_handler(&router), net.Endpoint{net.IP4_Loopback, 8080}); err != nil {
+	if err := server.listen_and_serve(&s, router.router_handler(&r), net.Endpoint{net.IP4_Loopback, 8080}); err != nil {
 		log.error(err)
 	}
 }

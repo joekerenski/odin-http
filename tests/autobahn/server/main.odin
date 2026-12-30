@@ -10,7 +10,7 @@ import "core:net"
 import "core:os"
 import "core:strconv"
 
-import http "../../.."
+import server "../../../server"
 import ws "../../../websocket"
 
 main :: proc() {
@@ -19,8 +19,8 @@ main :: proc() {
 	port := 9001
 	if len(os.args) > 1 { port, _ = strconv.parse_int(os.args[1]) }
 
-	s: http.Server
-	handler := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	s: server.Server
+	handler := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		// Autobahn's case 9 sends messages up to 16MiB.
 		opts := ws.Opts{
 			max_message_size = 64 * mem.Megabyte,
@@ -38,7 +38,7 @@ main :: proc() {
 		})
 	})
 
-	http.server_shutdown_on_interrupt(&s)
+	server.server_shutdown_on_interrupt(&s)
 	// Any address so the suite can reach it from inside its container.
-	fmt.println(http.listen_and_serve(&s, handler, net.Endpoint{address = net.IP4_Any, port = port}))
+	fmt.println(server.listen_and_serve(&s, handler, net.Endpoint{address = net.IP4_Any, port = port}))
 }

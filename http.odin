@@ -1,12 +1,9 @@
 package http
 
-import "base:runtime"
-
 import "core:io"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
-import "core:sync"
 import "core:time"
 
 Requestline_Error :: enum {
@@ -130,9 +127,7 @@ method_string :: proc(m: Method) -> string #no_bounds_check {
 	return _method_strings[m]
 }
 
-method_parse :: proc(m: string) -> (method: Method, ok: bool) #no_bounds_check {
-	// PERF: I assume this is faster than a map with this amount of items.
-
+method_parse :: proc(m: string) -> (method: Method, ok: bool) {
 	for r in Method {
 		if _method_strings[r] == m {
 			return r, true
@@ -163,14 +158,14 @@ header_parse :: proc(headers: ^Headers, line: string, allocator := context.temp_
 	switch tmp_key {
 	case "host":
 		// RFC 9112 3.2: A server MUST respond with 400 to any request with multiple Host header fields.
-		if headers_has_unsafe(headers^, "host") { return }
+		if headers_has_lower(headers^, "host") { return }
 
 	case "content-length":
 		// RFC 9112 6.3: an invalid Content-Length, or differing values, make the framing invalid.
 		// Identical duplicates are tolerated and collapsed into one, so the stored value is always
 		// a single valid number.
 		b := parse_content_length(value) or_return
-		if cl, has_cl := headers_get_unsafe(headers^, "content-length"); has_cl {
+		if cl, has_cl := headers_get_lower(headers^, "content-length"); has_cl {
 			a, _ := parse_content_length(cl)
 			(a == b) or_return
 			delete(tmp_key, key_allocator)
@@ -185,7 +180,7 @@ header_parse :: proc(headers: ^Headers, line: string, allocator := context.temp_
 	// (",") and optional whitespace (OWS, defined in Section 5.6.3). For
 	// consistency, use comma SP. Cookie headers are the exception (RFC 6265 5.4):
 	// their field values are joined with semicolon SP instead.
-	key_ptr, value_ptr, just_inserted := headers_entry_unsafe(headers, tmp_key)
+	key_ptr, value_ptr, just_inserted, _ := map_entry(&headers._kv, tmp_key)
 	if just_inserted {
 		value = strings.clone(value, allocator)
 	} else {
@@ -255,7 +250,7 @@ header_allowed_trailer :: proc(key: string) -> bool {
 	// odinfmt:enable
 }
 
-@(private)
+@(private="package")
 DATE_LENGTH :: len("Fri, 05 Feb 2023 09:01:10 GMT")
 
 // Formats a time in the HTTP header format (no timezone conversion is done, GMT expected):
@@ -340,8 +335,6 @@ date_parse :: proc(value: string) -> (t: time.Time, ok: bool) #no_bounds_check {
 }
 
 request_path_write :: proc(w: io.Writer, target: URL) -> io.Error {
-	// TODO: maybe net.percent_encode.
-
 	if target.path == "" {
 		io.write_byte(w, '/') or_return
 	} else {
@@ -362,15 +355,23 @@ request_path :: proc(target: URL, allocator := context.allocator) -> (rq_path: s
 	return strings.to_string(res)
 }
 
-_dynamic_unwritten :: proc(d: [dynamic]$E) -> []E  {
-	return (cast([^]E)raw_data(d))[len(d):cap(d)]
+// Validates the framing headers of a message: a Transfer-Encoding must be a list ending in a single
+// "chunked", and when it is present a Content-Length is removed. Content-Length must be a number.
+headers_validate :: proc(headers: ^Headers) -> bool {
+	if enc_header, ok := headers_get_lower(headers^, "transfer-encoding"); ok {
+		(parse_transfer_encoding(enc_header) == .Chunked) or_return
+
+		if headers_has_lower(headers^, "content-length") {
+			headers_delete_lower(headers, "content-length")
+		}
+	} else if cl, has_cl := headers_get_lower(headers^, "content-length"); has_cl {
+		_ = parse_content_length(cl) or_return
+	}
+
+	return true
 }
 
-_dynamic_add_len :: proc(d: ^[dynamic]$E, len: int) {
-	(transmute(^runtime.Raw_Dynamic_Array)d).len += len
-}
-
-@(private)
+@(private="file")
 write_padded_int :: proc(w: io.Writer, i: int) -> io.Error {
 	if i < 10 {
 		io.write_string(w, PADDED_NUMS[i]) or_return
@@ -381,13 +382,13 @@ write_padded_int :: proc(w: io.Writer, i: int) -> io.Error {
 	return err
 }
 
-@(private)
+@(private="file")
 PADDED_NUMS := [10]string{"00", "01", "02", "03", "04", "05", "06", "07", "08", "09"}
 
-@(private)
+@(private="file")
 DAYS := [7]string{"Sun, ", "Mon, ", "Tue, ", "Wed, ", "Thu, ", "Fri, ", "Sat, "}
 
-@(private)
+@(private="file")
 MONTHS := [13]string {
 	" ", // Jan is 1, so 0 should never be accessed.
 	" Jan ",
@@ -402,49 +403,4 @@ MONTHS := [13]string {
 	" Oct ",
 	" Nov ",
 	" Dec ",
-}
-
-@(private)
-Atomic :: struct($T: typeid) {
-	raw: T,
-}
-
-@(private)
-atomic_store :: #force_inline proc(a: ^Atomic($T), val: T) {
-	sync.atomic_store(&a.raw, val)
-}
-
-@(private)
-atomic_load :: #force_inline proc(a: ^Atomic($T)) -> T {
-	return sync.atomic_load(&a.raw)
-}
-
-import "core:testing"
-
-@(test)
-test_dynamic_unwritten :: proc(t: ^testing.T) {
-	{
-		d  := make([dynamic]int, 4, 8)
-		du := _dynamic_unwritten(d)
-
-		testing.expect(t, len(du) == 4)
-	}
-
-	{
-		d := slice.into_dynamic([]int{1, 2, 3, 4, 5})
-		_dynamic_add_len(&d, 3)
-		du := _dynamic_unwritten(d)
-
-		testing.expect(t, len(d)  == 3)
-		testing.expect(t, len(du) == 2)
-		testing.expect(t, du[0] == 4)
-		testing.expect(t, du[1] == 5)
-	}
-
-	{
-		d := slice.into_dynamic([]int{})
-		du := _dynamic_unwritten(d)
-
-		testing.expect(t, len(du) == 0)
-	}
 }

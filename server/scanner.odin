@@ -1,10 +1,9 @@
-#+private
-package http
+package server
 
-import "core:mem/virtual"
 import "base:intrinsics"
 
 import "core:bufio"
+import "core:mem/virtual"
 import "core:nbio"
 import "core:time"
 
@@ -32,7 +31,7 @@ scan_num_bytes :: proc(split_data: rawptr, data: []byte, at_eof: bool) -> (advan
 }
 
 // A callback based scanner over the connection based on nbio.
-Scanner :: struct /* #no_copy */ {
+Scanner :: struct {
 	connection:                   ^Connection,
 	split:                        Split_Proc,
 	split_data:                   rawptr,
@@ -264,7 +263,6 @@ scanner_scan :: proc(
 		resize(&s.buf, new_size)
 
 		could_be_too_short = old_size >= len(s.buf)
-
 	}
 
 	// Read data into the buffer

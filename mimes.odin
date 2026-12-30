@@ -1,7 +1,5 @@
 package http
 
-import "core:path/filepath"
-
 Mime_Type :: enum {
 	Plain,
 	Octet_Stream,
@@ -49,8 +47,19 @@ Mime_Type :: enum {
 // Determines the type from the file extension (case-insensitive). Unknown extensions are
 // `.Octet_Stream`, so browsers download instead of guessing (and possibly rendering) them.
 mime_from_extension :: proc(s: string) -> Mime_Type {
+	// Find the last path separator and the dot after it, without importing core:path/filepath.
+	base_start := 0
+	for i in 0 ..< len(s) {
+		if s[i] == '/' || s[i] == '\\' { base_start = i + 1 }
+	}
+	dot := -1
+	for i in base_start ..< len(s) {
+		if s[i] == '.' { dot = i }
+	}
+	if dot < 0 { return .Octet_Stream }
+
 	ext_buf: [16]byte
-	ext := filepath.ext(s)
+	ext := s[dot:]
 	if len(ext) > len(ext_buf) { return .Octet_Stream }
 	for i in 0 ..< len(ext) {
 		c := ext[i]

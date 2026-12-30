@@ -16,6 +16,7 @@ import "core:time"
 
 import http "../.."
 import "../../client"
+import server "../../server"
 
 @(private="file")
 Up_Mode :: enum {
@@ -37,8 +38,8 @@ Up_Mode :: enum {
 
 @(private="file")
 Up :: struct {
-	req:       ^http.Request,
-	res:       ^http.Response,
+	req:       ^server.Request,
+	res:       ^server.Response,
 	mode:      Up_Mode,
 	n:         int,
 	pieces:    int,
@@ -53,8 +54,8 @@ Streams the body and responds with what it got: "n=<bytes> sum=<fnv64a> max=<lar
 trailer=<X-T trailer>". Paths: /up, /up-async, /up-hold, /up-limit, /up-reject, /up-reject-timer,
 /up-ignore (see Up_Mode), anything else responds "hello".
 */
-upload_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+upload_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		mode: Up_Mode
 		switch req.url.path {
 		case "/up":              mode = .Next
@@ -65,21 +66,21 @@ upload_handler :: proc() -> http.Handler {
 		case "/up-reject-timer": mode = .Reject_Timer
 		case "/up-ignore":       mode = .Ignore
 		case:
-			http.respond_plain(res, "hello")
+			server.respond_plain(res, "hello")
 			return
 		}
 
 		up := new(Up, context.temp_allocator)
 		up^ = {req = req, res = res, mode = mode, sum = 0xcbf29ce484222325}
-		http.body_stream(req, 1000 if mode == .Limit else -1, up, on_piece)
+		server.body_stream(req, 1000 if mode == .Limit else -1, up, on_piece)
 		if mode == .Ignore {
-			http.respond(res, http.Status.Accepted)
+			server.respond(res, http.Status.Accepted)
 		}
 
-		on_piece :: proc(up: rawptr, data: []byte, done: bool, err: http.Body_Error) {
+		on_piece :: proc(up: rawptr, data: []byte, done: bool, err: server.Body_Error) {
 			up := (^Up)(up)
 			if err != nil {
-				http.respond(up.res, http.body_error_status(err))
+				server.respond(up.res, server.body_error_status(err))
 				return
 			}
 			up.n        += len(data)
@@ -90,28 +91,28 @@ upload_handler :: proc() -> http.Handler {
 
 			switch up.mode {
 			case .Reject:
-				http.respond(up.res, http.Status.Payload_Too_Large)
+				server.respond(up.res, http.Status.Payload_Too_Large)
 				return
 			case .Reject_Timer:
 				nbio.timeout_poly(20 * time.Millisecond, up, proc(_: ^nbio.Operation, up: ^Up) {
-					http.respond(up.res, http.Status.Payload_Too_Large)
+					server.respond(up.res, http.Status.Payload_Too_Large)
 				})
 				return
 			case .Next, .Limit, .Ignore:
 			case .Async, .Hold:
 				nbio.timeout_poly(400 * time.Millisecond if up.mode == .Hold else time.Millisecond, up, proc(_: ^nbio.Operation, up: ^Up) {
 					if up.done { up_respond(up); return }
-					http.body_stream_next(up.req)
+					server.body_stream_next(up.req)
 				})
 				return
 			}
 			if done { up_respond(up); return }
-			http.body_stream_next(up.req)
+			server.body_stream_next(up.req)
 		}
 
 		up_respond :: proc(up: ^Up) {
 			trailer, _ := http.headers_get(up.req.trailers, "x-t")
-			http.respond_plain(up.res, fmt.bprintf(up.out[:], "n=%i sum=%x max=%i trailer=%s", up.n, up.sum, up.max_piece, trailer))
+			server.respond_plain(up.res, fmt.bprintf(up.out[:], "n=%i sum=%x max=%i trailer=%s", up.n, up.sum, up.max_piece, trailer))
 		}
 	})
 }
@@ -173,7 +174,7 @@ upload_content_length :: proc(t: ^testing.T) {
 		resp := roundtrip(ts, post(path, data, "Connection: close\r\n"), wait = 5 * time.Second)
 		testing.expectf(t, strings.contains(resp, want_body(data)), "%s: %q", path, resp)
 		// The body went through the connection's read buffer, it never grew.
-		testing.expectf(t, strings.contains(resp, fmt.tprintf("max=%i", http.STREAM_BUF_SIZE)), "%s: %q", path, resp)
+		testing.expectf(t, strings.contains(resp, fmt.tprintf("max=%i", server.STREAM_BUF_SIZE)), "%s: %q", path, resp)
 	}
 }
 
@@ -197,7 +198,7 @@ upload_huge :: proc(t: ^testing.T) {
 		if !raw_send(c, string(buf)) { break }
 	}
 	resp, _ := raw_recv(c, 5 * time.Second)
-	testing.expectf(t, strings.contains(resp, fmt.tprintf("n=%i sum=%x max=%i", SIZE, sum, http.STREAM_BUF_SIZE)), "%q", resp)
+	testing.expectf(t, strings.contains(resp, fmt.tprintf("n=%i sum=%x max=%i", SIZE, sum, server.STREAM_BUF_SIZE)), "%q", resp)
 }
 
 @(test)
@@ -322,7 +323,7 @@ upload_limits :: proc(t: ^testing.T) {
 	testing.expectf(t, status_of(resp) == 413, "chunked: %q", resp)
 
 	// Not limited by max_body_size.
-	opts := http.Default_Server_Opts
+	opts := server.Default_Server_Opts
 	opts.max_body_size = 1000
 	ts2 := server_start(t, upload_handler(), opts)
 	defer server_stop(ts2)
@@ -381,7 +382,7 @@ upload_client_disconnects :: proc(t: ^testing.T) {
 @(test)
 upload_min_rate :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
-	opts := http.Default_Server_Opts
+	opts := server.Default_Server_Opts
 	opts.body_read_timeout = 300 * time.Millisecond
 	opts.body_min_rate     = 1000
 	h := upload_handler()
@@ -583,8 +584,8 @@ client_upload_rejected :: proc(t: ^testing.T) {
 @(test)
 tls_upload :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
-	opts := http.Default_Server_Opts
-	opts.tls = http.TLS_Opts{cert_file = TLS_DIR + "server_a.pem", key_file = TLS_DIR + "server_a.key"}
+	opts := server.Default_Server_Opts
+	opts.tls = server.TLS_Opts{cert_file = TLS_DIR + "server_a.pem", key_file = TLS_DIR + "server_a.key"}
 	ts := server_start(t, upload_handler(), opts, threads = 2)
 	defer server_stop(ts)
 	defer client.close_idle_connections()
@@ -603,7 +604,7 @@ tls_upload :: proc(t: ^testing.T) {
 		testing.expectf(t, err == nil && strings.has_prefix(res.body, want_body(data)), "memory: %v %q", err, res.body)
 		// Pieces are what one read of the TLS layer gives, never more than the buffer.
 		max_piece, _ := strconv.parse_int(strings.split(res.body[strings.index(res.body, "max=") + 4:], " ", context.temp_allocator)[0])
-		testing.expectf(t, max_piece > 0 && max_piece <= http.STREAM_BUF_SIZE, "largest piece %i", max_piece)
+		testing.expectf(t, max_piece > 0 && max_piece <= server.STREAM_BUF_SIZE, "largest piece %i", max_piece)
 		client.response_destroy(&res)
 	}
 

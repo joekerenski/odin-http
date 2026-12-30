@@ -5,12 +5,15 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 
-Cookie_Same_Site :: enum {
+Same_Site :: enum {
 	Unspecified,
 	None,
 	Strict,
 	Lax,
 }
+
+Cookie_Same_Site :: Same_Site
+SameSite :: Same_Site
 
 Cookie :: struct {
 	_raw:         string,
@@ -23,7 +26,7 @@ Cookie :: struct {
 	http_only:    bool,
 	partitioned:  bool,
 	secure:       bool,
-	same_site:    Cookie_Same_Site,
+	same_site:    Same_Site,
 }
 
 // Reports whether the cookie can be written without injecting attributes or headers:
@@ -390,14 +393,15 @@ cookie_date_parse :: proc(value: string) -> (t: time.Time, ok: bool) {
 }
 
 /*
-Retrieves the cookie with the given `key` out of the requests `Cookie` header.
+Retrieves the cookie with the given `key` out of the request's `Cookie` header. `r` may be any
+struct with a `headers: Headers` field (such as the server's Request).
 
 If the same key is in the header multiple times the first one is returned: browsers send cookies with
 more specific paths first, and a sibling (sub)domain can add a cookie with the same name but can't
 make it come first.
 */
-request_cookie_get :: proc(r: ^Request, key: string) -> (value: string, ok: bool) {
-	cookies := headers_get_unsafe(r.headers, "cookie") or_return
+request_cookie_get :: proc(r: ^$R, key: string) -> (value: string, ok: bool) {
+	cookies := headers_get(r.headers, "cookie") or_return
 
 	for k, v in request_cookies_iter(&cookies) {
 		if key == k { return v, true }
@@ -407,14 +411,15 @@ request_cookie_get :: proc(r: ^Request, key: string) -> (value: string, ok: bool
 }
 
 /*
-Allocates a map with the given allocator and puts all cookie pairs from the requests `Cookie` header into it.
+Allocates a map with the given allocator and puts all cookie pairs from the request's `Cookie`
+header into it. `r` may be any struct with a `headers: Headers` field.
 
 If the same key is in the header multiple times the first one is kept, see `request_cookie_get`.
 */
-request_cookies :: proc(r: ^Request, allocator := context.temp_allocator) -> (res: map[string]string) {
+request_cookies :: proc(r: ^$R, allocator := context.temp_allocator) -> (res: map[string]string) {
 	res.allocator = allocator
 
-	cookies := headers_get_unsafe(r.headers, "cookie") or_else ""
+	cookies := headers_get(r.headers, "cookie") or_else ""
 	for k, v in request_cookies_iter(&cookies) {
 		if k in res { continue }
 		res[k] = v

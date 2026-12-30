@@ -8,10 +8,11 @@ import "core:testing"
 import "core:time"
 
 import http "../.."
+import server "../../server"
 
 @(private="file")
 Stage1_Hijack_State :: struct {
-	res:             ^http.Response,
+	res:             ^server.Response,
 	ready:           sync.Sema,
 	callback_called: bool,
 	callback_ok:     bool,
@@ -21,10 +22,10 @@ Stage1_Hijack_State :: struct {
 
 @(test)
 stage1_duplicate_cookie_headers :: proc(t: ^testing.T) {
-	h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	h := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		cookie, _ := http.headers_get(req.headers, "cookie")
 		other, _ := http.headers_get(req.headers, "x-test")
-		http.respond_plain(res, strings.concatenate({cookie, " | ", other}, context.temp_allocator))
+		server.respond_plain(res, strings.concatenate({cookie, " | ", other}, context.temp_allocator))
 	})
 	ts := server_start(t, h)
 	defer server_stop(ts)
@@ -35,7 +36,7 @@ stage1_duplicate_cookie_headers :: proc(t: ^testing.T) {
 
 @(test)
 stage1_leading_empty_line_uses_header_timeout :: proc(t: ^testing.T) {
-	opts := http.Default_Server_Opts
+	opts := server.Default_Server_Opts
 	opts.idle_timeout   = 10 * time.Second
 	opts.header_timeout = 300 * time.Millisecond
 	ts := server_start(t, echo_handler(), opts)
@@ -59,7 +60,7 @@ stage1_leading_empty_line_uses_header_timeout :: proc(t: ^testing.T) {
 
 @(test)
 stage1_auto_expect_continue_disabled_rejects :: proc(t: ^testing.T) {
-	opts := http.Default_Server_Opts
+	opts := server.Default_Server_Opts
 	opts.auto_expect_continue = false
 	ts := server_start(t, echo_handler(), opts)
 	defer server_stop(ts)
@@ -79,19 +80,19 @@ stage1_hijack_after_failed_body_is_rejected :: proc(t: ^testing.T) {
 	st := new(Stage1_Hijack_State)
 	defer free(st)
 
-	h := http.Handler{
+	h := server.Handler{
 		user_data = st,
-		handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
+		handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
 			st := (^Stage1_Hijack_State)(h.user_data)
 			st.res = res
-			http.body(req, 2, st, proc(user: rawptr, _: http.Body, err: http.Body_Error) {
+			server.body(req, 2, st, proc(user: rawptr, _: server.Body, err: server.Body_Error) {
 				st := (^Stage1_Hijack_State)(user)
 				if err == nil {
-					http.respond_plain(st.res, "unexpected")
+					server.respond_plain(st.res, "unexpected")
 					sync.sema_post(&st.ready)
 					return
 				}
-				http.response_hijack(st.res, st, proc(user: rawptr, _: http.Hijacked, _: []byte, ok: bool) {
+				server.response_hijack(st.res, st, proc(user: rawptr, _: server.Hijacked, _: []byte, ok: bool) {
 					st := (^Stage1_Hijack_State)(user)
 					st.callback_called = true
 					st.callback_ok = ok
@@ -115,24 +116,24 @@ stage1_hijack_close_in_callback_with_buffered_bytes :: proc(t: ^testing.T) {
 	st := new(Stage1_Hijack_State)
 	defer free(st)
 
-	h := http.Handler{
+	h := server.Handler{
 		user_data = st,
-		handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
+		handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
 			st := (^Stage1_Hijack_State)(h.user_data)
 			if req.url.path != "/hijack" {
-				http.respond_plain(res, "hello")
+				server.respond_plain(res, "hello")
 				return
 			}
 			res.status = .Switching_Protocols
 			http.headers_set(&res.headers, "upgrade", "stage1")
 			http.headers_set(&res.headers, "connection", "upgrade")
-			http.response_hijack(res, st, proc(user: rawptr, h: http.Hijacked, buffered: []byte, ok: bool) {
+			server.response_hijack(res, st, proc(user: rawptr, h: server.Hijacked, buffered: []byte, ok: bool) {
 				st := (^Stage1_Hijack_State)(user)
 				st.callback_called = true
 				st.callback_ok     = ok
 				st.buffered_len    = len(buffered)
 				if len(buffered) > 0 { st.first_byte = buffered[0] }
-				if ok { http.hijacked_close(h) }
+				if ok { server.hijacked_close(h) }
 				sync.sema_post(&st.ready)
 			})
 		},
@@ -184,8 +185,8 @@ stage1_worker_threads_temp_allocator_and_shutdown :: proc(t: ^testing.T) {
 
 @(test)
 stage1_shutdown_abandon_releases_connection :: proc(t: ^testing.T) {
-	hang := http.handler(proc(_: ^http.Request, _: ^http.Response) {})
-	opts := http.Default_Server_Opts
+	hang := server.handler(proc(_: ^server.Request, _: ^server.Response) {})
+	opts := server.Default_Server_Opts
 	opts.shutdown_timeout = 150 * time.Millisecond
 	ts := server_start(t, hang, opts)
 
@@ -206,28 +207,28 @@ stage1_shutdown_abandon_releases_connection :: proc(t: ^testing.T) {
 
 @(test)
 stage1_listen_reset_and_early_serve_cleanup :: proc(t: ^testing.T) {
-	opts := http.Default_Server_Opts
+	opts := server.Default_Server_Opts
 	opts.thread_count = 1
-	s := new(http.Server)
+	s := new(server.Server)
 	defer free(s)
 	endpoint := net.Endpoint{address = net.IP4_Loopback, port = 0}
 
-	err := http.listen(s, endpoint, opts)
+	err := server.listen(s, endpoint, opts)
 	if !testing.expect(t, err == nil, "first listen failed") { return }
-	http.server_shutdown(s)
-	http.serve(s, echo_handler()) // Closing before serving: cleans up and returns.
+	server.server_shutdown(s)
+	server.serve(s, echo_handler()) // Closing before serving: cleans up and returns.
 	testing.expect(t, s.threads == nil)
 
 	// A fresh listen resets the closing flag and works again on the same Server.
-	err = http.listen(s, endpoint, opts)
+	err = server.listen(s, endpoint, opts)
 	if !testing.expect(t, err == nil, "second listen failed after early serve") { return }
-	http.server_shutdown(s)
-	http.serve(s, echo_handler())
+	server.server_shutdown(s)
+	server.serve(s, echo_handler())
 }
 
 @(test)
 stage1_scanner_shrink_preserves_pipelined_request :: proc(t: ^testing.T) {
-	opts := http.Default_Server_Opts
+	opts := server.Default_Server_Opts
 	opts.limit_headers = 200_000
 	ts := server_start(t, echo_handler(), opts)
 	defer server_stop(ts)

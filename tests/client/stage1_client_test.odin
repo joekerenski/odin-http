@@ -92,7 +92,7 @@ stage1_with_json_failure_leaves_no_partial_json :: proc(t: ^testing.T) {
 	testing.expectf(t, err != nil, "expected marshal error")
 	testing.expect_value(t, string(bytes.buffer_to_bytes(&r.body)), "keep")
 	testing.expect_value(t, r.method, http.Method.Get)
-	testing.expect(t, !http.headers_has_unsafe(r.headers, "content-type"))
+	testing.expect(t, !http.headers_has(r.headers, "content-type"))
 
 	Good :: struct { x: int }
 	if gerr := client.with_json(&r, Good{x = 1}); gerr != nil {
@@ -100,7 +100,7 @@ stage1_with_json_failure_leaves_no_partial_json :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, r.method, http.Method.Post)
 	testing.expect_value(t, string(bytes.buffer_to_bytes(&r.body)), "{\"x\":1}")
-	testing.expect_value(t, http.headers_get_unsafe(r.headers, "content-type"), "application/json")
+	testing.expect_value(t, http.headers_get(r.headers, "content-type"), "application/json")
 }
 
 @(test)

@@ -1,4 +1,4 @@
-package http
+package server
 
 import "core:bufio"
 import "core:io"
@@ -6,6 +6,8 @@ import "core:log"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
+
+import http ".."
 
 Body :: string
 
@@ -204,63 +206,12 @@ _form_url_decode_component :: proc(s: string, allocator: mem.Allocator) -> (out:
 	if strings.index_any(s, "%+") < 0 {
 		return s, false, true
 	}
-
-	hex_val :: proc(c: byte) -> (int, bool) {
-		switch c {
-		case '0' ..= '9': return int(c - '0'), true
-		case 'a' ..= 'f': return int(c - 'a' + 10), true
-		case 'A' ..= 'F': return int(c - 'A' + 10), true
-		}
-		return 0, false
-	}
-
-	b, berr := strings.builder_make_len_cap(0, len(s), allocator)
-	if berr != nil { return "", false, false }
-	failed := false
-
-	for i := 0; i < len(s); {
-		switch s[i] {
-		case '+':
-			strings.write_byte(&b, ' ')
-			i += 1
-		case '%':
-			if i + 1 < len(s) && s[i + 1] == '%' {
-				strings.write_byte(&b, '%')
-				i += 2
-				continue
-			}
-			if i + 2 >= len(s) {
-				failed = true
-				break
-			}
-			hi, hi_ok := hex_val(s[i + 1])
-			if !hi_ok {
-				failed = true
-				break
-			}
-			lo, lo_ok := hex_val(s[i + 2])
-			if !lo_ok {
-				failed = true
-				break
-			}
-			strings.write_byte(&b, byte(hi << 4 | lo))
-			i += 3
-		case:
-			strings.write_byte(&b, s[i])
-			i += 1
-		}
-		if failed { break }
-	}
-
-	if failed {
-		strings.builder_destroy(&b)
-		return "", false, false
-	}
-	return strings.to_string(b), true, true
+	out, ok = http.percent_decode_form(s, allocator)
+	return out, ok, ok
 }
 
 // Returns an appropriate status code for the given body error.
-body_error_status :: proc(e: Body_Error) -> Status {
+body_error_status :: proc(e: Body_Error) -> http.Status {
 	switch t in e {
 	case bufio.Scanner_Extra_Error:
 		switch t {
@@ -420,7 +371,7 @@ _body_chunked :: proc(req: ^Request, max_length: int, user_data: rawptr, cb: Bod
 				fail(s, .Bad_Read_Count if err == .Too_Long else err)
 				break
 			}
-			size, ok := parse_chunk_size_line(token)
+			size, ok := http.parse_chunk_size_line(token)
 			if !ok {
 				log.infof("Encountered an invalid chunk size when decoding a chunked body: %q", token)
 				fail(s, .Bad_Read_Count)
@@ -541,16 +492,16 @@ _body_trailer_line :: proc(req: ^Request, line: string, bytes_left, count: ^int)
 		return .Too_Long
 	}
 
-	key, ok := header_parse(&req.trailers, line)
+	key, ok := http.header_parse(&req.trailers, line)
 	if !ok {
 		log.infof("Invalid trailer field when decoding chunked body: %q", line)
 		return .Bad_Read_Count
 	}
 
 	// A recipient MUST ignore (or consider as an error) any fields that are forbidden to be sent in a trailer.
-	if !header_allowed_trailer(key) {
+	if !http.header_allowed_trailer(key) {
 		log.infof("Invalid trailer header received, discarding it: %q", key)
-		headers_delete_unsafe(&req.trailers, key)
+		http.headers_delete(&req.trailers, key)
 	}
 	return nil
 }

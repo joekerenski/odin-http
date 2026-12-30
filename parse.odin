@@ -195,6 +195,92 @@ header_list_has_token :: proc "contextless" (value: string, token: string) -> bo
 	}
 }
 
+// Reports whether a `Connection` field value contains `token`.
+connection_has_token :: proc "contextless" (value: string, token: string) -> bool {
+	return header_list_has_token(value, token)
+}
+
+// Reports whether a `Connection` field value asks for the connection to be closed.
+connection_has_close :: proc "contextless" (value: string) -> bool {
+	return header_list_has_token(value, "close")
+}
+
+// Accept-Encoding helpers (RFC 9110 12.5.3).
+
+// Reports whether an `Accept-Encoding` field value accepts `encoding` with quality > 0.
+accept_encoding_allows :: proc "contextless" (header: string, encoding: string) -> bool {
+	s := header
+	wildcard_ok := false
+	wildcard_seen := false
+	for {
+		comma := -1
+		for i in 0 ..< len(s) {
+			if s[i] == ',' { comma = i; break }
+		}
+		elem := trim_ows(s if comma < 0 else s[:comma])
+		if len(elem) > 0 {
+			name := elem
+			params := ""
+			for i in 0 ..< len(elem) {
+				if elem[i] == ';' {
+					name = trim_ows(elem[:i])
+					params = elem[i + 1:]
+					break
+				}
+			}
+			allowed := _qvalue_nonzero(params)
+			if ascii_equal_fold(name, encoding) {
+				return allowed
+			}
+			if name == "*" {
+				wildcard_seen = true
+				wildcard_ok = allowed
+			}
+		}
+		if comma < 0 { break }
+		s = s[comma + 1:]
+	}
+	return wildcard_seen && wildcard_ok
+}
+
+// Parses an `Accept-Encoding` header value for a particular coding (defaults to gzip).
+parse_accept_encoding :: proc "contextless" (header: string, encoding := "gzip") -> bool {
+	return accept_encoding_allows(header, encoding)
+}
+
+accepts_gzip :: proc "contextless" (header: string) -> bool {
+	return accept_encoding_allows(header, "gzip")
+}
+
+// Parses optional `; q=...` parameters; returns true unless an explicit `q=0` / `q=0.000` is present.
+@(private="file")
+_qvalue_nonzero :: proc "contextless" (params: string) -> bool {
+	s := params
+	for {
+		semi := -1
+		for i in 0 ..< len(s) {
+			if s[i] == ';' { semi = i; break }
+		}
+		part := trim_ows(s if semi < 0 else s[:semi])
+		eq := -1
+		for i in 0 ..< len(part) {
+			if part[i] == '=' { eq = i; break }
+		}
+		if eq > 0 && ascii_equal_fold(trim_ows(part[:eq]), "q") {
+			val := trim_ows(part[eq + 1:])
+			if len(val) == 0 { return false }
+			for i in 0 ..< len(val) {
+				ch := val[i]
+				if ch >= '1' && ch <= '9' { return true }
+			}
+			return false
+		}
+		if semi < 0 { break }
+		s = s[semi + 1:]
+	}
+	return true
+}
+
 // HTTP-version = "HTTP/" DIGIT "." DIGIT (RFC 9112 2.3), case-sensitive.
 parse_http_version :: proc "contextless" (s: string) -> (v: Version, ok: bool) {
 	if len(s) != 8 || s[:5] != "HTTP/" || s[6] != '.' { return }

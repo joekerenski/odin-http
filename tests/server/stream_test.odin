@@ -141,7 +141,7 @@ stream_arrives_as_sent :: proc(t: ^testing.T) {
 	testing.expectf(t, err == nil, "err %v", err)
 	testing.expect(t, res.status == .OK && s.head == .OK && s.heads == 1)
 	testing.expect_value(t, res.body, "")
-	testing.expect_value(t, http.headers_get_unsafe(res.headers, "x-kind"), "drip")
+	testing.expect_value(t, http.headers_get(res.headers, "x-kind"), "drip")
 	testing.expect_value(t, strings.to_string(s.body), "one two three four five")
 	// Incremental: the pieces arrived over the whole stream, not all at the end.
 	if len(s.arrivals) >= 2 {
@@ -224,7 +224,7 @@ stream_server_sent_events :: proc(t: ^testing.T) {
 	sse: client.SSE
 	client.sse_init(&sse, proc(ev: client.SSE_Event, user_data: rawptr) -> bool {
 		g := (^Got)(user_data)
-		append(&g.list, fmt.aprintf("%s %s", ev.type, ev.data, allocator = context.temp_allocator))
+		append(&g.list, fmt.aprintf("%s %s", ev.type, ev.data, allocator = g.list.allocator))
 		return ev.data != "[DONE]"
 	}, &got)
 	defer client.sse_destroy(&sse)

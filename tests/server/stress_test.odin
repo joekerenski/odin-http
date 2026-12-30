@@ -13,7 +13,6 @@ package tests_server
 import "core:bytes"
 import "core:fmt"
 import "core:hash"
-import "core:io"
 import "core:log"
 import "core:math/rand"
 import "core:nbio"
@@ -26,9 +25,9 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-import http "../.."
 import "../../client"
 import ws "../../websocket"
+import server "../../server"
 
 STRESS_SECONDS :: #config(STRESS_SECONDS, 0)
 
@@ -50,8 +49,8 @@ big_body: [64 * 1024]byte
 
 // Timeouts relaxed enough for loaded/sanitized runs, short enough to matter.
 @(private="file")
-stress_opts :: proc() -> http.Server_Opts {
-	opts := http.Default_Server_Opts
+stress_opts :: proc() -> server.Server_Opts {
+	opts := server.Default_Server_Opts
 	opts.idle_timeout      = 2 * time.Second
 	opts.header_timeout    = 2 * time.Second
 	opts.body_read_timeout = 2 * time.Second
@@ -137,10 +136,10 @@ session_event_loop :: proc(s: ^Stress) -> bool {
 @(private="file")
 expect_drained :: proc(t: ^testing.T, ts: ^Test_Server, loc := #caller_location) {
 	start := time.tick_now()
-	for sync.atomic_load(&ts.server.conn_count.raw) > 0 && time.tick_since(start) < 5 * time.Second {
+	for sync.atomic_load(&ts.srv.conn_count.raw) > 0 && time.tick_since(start) < 5 * time.Second {
 		time.sleep(10 * time.Millisecond)
 	}
-	n := sync.atomic_load(&ts.server.conn_count.raw)
+	n := sync.atomic_load(&ts.srv.conn_count.raw)
 	testing.expectf(t, n == 0, "%i connections still open 5s after all clients left", n, loc = loc)
 }
 
@@ -162,18 +161,18 @@ expect_healthy :: proc(t: ^testing.T, ts: ^Test_Server, loc := #caller_location)
 //            discarded, the connection stays)
 //   other    "hello"
 @(private="file")
-Stress_Sup :: struct { req: ^http.Request, res: ^http.Response, n: int, sum: u64, done: bool }
+Stress_Sup :: struct { req: ^server.Request, res: ^server.Response, n: int, sum: u64, done: bool }
 
 @(private="file")
 stress_sup_respond :: proc(sup: ^Stress_Sup) {
-	http.respond_plain(sup.res, fmt.tprintf("%i %x", sup.n, sup.sum))
+	server.respond_plain(sup.res, fmt.tprintf("%i %x", sup.n, sup.sum))
 }
 
 @(private="file")
-stress_sup_on_piece :: proc(sup: rawptr, data: []byte, done: bool, err: http.Body_Error) {
+stress_sup_on_piece :: proc(sup: rawptr, data: []byte, done: bool, err: server.Body_Error) {
 	sup := (^Stress_Sup)(sup)
 	if err != nil {
-		http.respond(sup.res, http.body_error_status(err))
+		server.respond(sup.res, server.body_error_status(err))
 		return
 	}
 	sup.n   += len(data)
@@ -181,49 +180,47 @@ stress_sup_on_piece :: proc(sup: rawptr, data: []byte, done: bool, err: http.Bod
 	sup.done = done
 	switch sup.req.url.path {
 	case "/sup-reject":
-		http.respond_plain(sup.res, "rejected")
+		server.respond_plain(sup.res, "rejected")
 	case "/sup-slow":
 		nbio.timeout_poly(time.Duration(rand.int_max(3)) * time.Millisecond, sup, proc(_: ^nbio.Operation, sup: ^Stress_Sup) {
-			if sup.done { stress_sup_respond(sup) } else { http.body_stream_next(sup.req) }
+			if sup.done { stress_sup_respond(sup) } else { server.body_stream_next(sup.req) }
 		})
 	case:
-		if done { stress_sup_respond(sup) } else { http.body_stream_next(sup.req) }
+		if done { stress_sup_respond(sup) } else { server.body_stream_next(sup.req) }
 	}
 }
 
 @(private="file")
-stress_handler :: proc(s: ^Stress) -> http.Handler {
+stress_handler :: proc(s: ^Stress) -> server.Handler {
 	return {
 		user_data = s,
-		handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
+		handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
 			switch req.url.path {
 			case "/echo":
-				http.body(req, 1 << 20, res, proc(res: rawptr, body: http.Body, err: http.Body_Error) {
-					res := (^http.Response)(res)
+				server.body(req, 1 << 20, res, proc(res: rawptr, body: server.Body, err: server.Body_Error) {
+					res := (^server.Response)(res)
 					if err != nil {
-						http.respond(res, http.body_error_status(err))
+						server.respond(res, server.body_error_status(err))
 						return
 					}
-					http.respond_plain(res, body)
+					server.respond_plain(res, body)
 				})
 			case "/sup", "/sup-slow", "/sup-reject":
 				sup := new(Stress_Sup, context.temp_allocator)
 				sup^ = {req = req, res = res, sum = 0xcbf29ce484222325}
-				http.body_stream(req, 1 << 20, sup, stress_sup_on_piece)
+				server.body_stream(req, 1 << 20, sup, stress_sup_on_piece)
 			case "/big":
-				http.respond_plain(res, string(big_body[:]))
+				server.respond_plain(res, string(big_body[:]))
 			case "/slow":
 				delay := time.Duration(1 + (uintptr(res) >> 4) % 30) * time.Millisecond
-				nbio.timeout_poly(delay, res, proc(_: ^nbio.Operation, res: ^http.Response) {
-					http.respond_plain(res, "slow")
+				nbio.timeout_poly(delay, res, proc(_: ^nbio.Operation, res: ^server.Response) {
+					server.respond_plain(res, "slow")
 				})
 			case "/stream":
-				res.status = .OK
-				rw: http.Response_Writer
-				w := http.response_writer_init(&rw, res, nil)
-				io.write_string(w, "streamed ")
-				io.write_string(w, "body")
-				io.close(w)
+				s := server.response_stream(res, .OK)
+				_ = server.response_stream_write_string(s, "streamed ")
+				_ = server.response_stream_write_string(s, "body")
+				server.response_stream_end(s)
 			case "/ws":
 				// Compression for the clients that offer it (ws_client_session), not for the raw ones.
 				ws.upgrade(req, res, {max_message_size = 1 << 20, ping_interval = -1, compression = true}, {
@@ -249,7 +246,7 @@ stress_handler :: proc(s: ^Stress) -> http.Handler {
 					},
 				})
 			case:
-				http.respond_plain(res, "hello")
+				server.respond_plain(res, "hello")
 			}
 		},
 	}
@@ -781,12 +778,12 @@ stress_shutdown_under_load :: proc(t: ^testing.T) {
 // --- TLS ---
 
 @(private="file")
-stress_tls_opts :: proc() -> http.Server_Opts {
+stress_tls_opts :: proc() -> server.Server_Opts {
 	opts := stress_opts()
 	// Well above the clients' idle timeout, see tls_client_round. (Idle connections closed under load
 	// are covered by the plain HTTP stress tests, whose clients don't pool.)
 	opts.idle_timeout = 10 * time.Second
-	opts.tls = http.TLS_Opts{cert_file = TLS_DIR + "server_a.pem", key_file = TLS_DIR + "server_a.key"}
+	opts.tls = server.TLS_Opts{cert_file = TLS_DIR + "server_a.pem", key_file = TLS_DIR + "server_a.key"}
 	return opts
 }
 

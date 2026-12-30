@@ -1,9 +1,11 @@
-package http
+package server
 
 import "core:log"
 import "core:mem"
 import "core:mem/virtual"
 import "core:net"
+
+import http ".."
 
 /*
 A connection taken over from the HTTP server with `response_hijack`, e.g. for WebSockets.
@@ -19,13 +21,9 @@ Hijacked :: struct {
 	socket: net.TCP_Socket,
 	client: net.Endpoint,
 	// Set when the connection is TLS: the owner reads and writes through `session` with the
-	// `tls_engine` from now on (it may hold ciphertext already received) and frees it.
-	tls:    Hijacked_TLS,
+	// `http.tls_engine` from now on (it may hold ciphertext already received) and frees it.
+	tls:    http.Hijacked_TLS,
 	_conn:  ^Connection,
-}
-
-Hijacked_TLS :: struct {
-	session: TLS_Session,
 }
 
 // Called once the response has been sent (ok) or failed to send (not ok, the connection is closed).
@@ -35,7 +33,7 @@ Hijack_Callback :: #type proc(user_data: rawptr, h: Hijacked, buffered: []byte, 
 // Called (once) on the connection's thread when the server starts a graceful shutdown.
 Hijack_Shutdown_Callback :: #type proc(user_data: rawptr)
 
-@(private)
+@(private="package")
 Hijack_State :: struct {
 	user_data:   rawptr,
 	cb:          Hijack_Callback,
@@ -67,21 +65,25 @@ response_hijack :: proc(r: ^Response, user_data: rawptr, cb: Hijack_Callback, on
 	body_ok, has_body_ok := req._body_ok.?
 	if req._framing != .None && (!has_body_ok || !body_ok) {
 		log.info("refusing to hijack a connection with an unread or failed request body")
-		headers_set_close(&r.headers)
-		r.status = .Bad_Request
-		respond(r)
+		http.headers_set_close(&r.headers)
+		respond(r, .Bad_Request)
 		cb(user_data, {}, nil, false)
 		return
 	}
 
+	context.temp_allocator = virtual.arena_allocator(&conn.temp_allocator)
 	r.sent = true
+	response_run_before_send_hooks(r)
+	r._committed = true
+
 	conn.hijack = new(Hijack_State, conn.server.conn_allocator)
 	conn.hijack^ = {user_data = user_data, cb = cb, on_shutdown = on_shutdown}
 
-	if !r._heading_written {
-		_response_write_heading(r, -1)
-	}
-	connection_send(conn, r._buf.buf[:], proc(c: ^Connection, ok: bool) {
+	heading := response_build_heading(r, {
+		content_length           = -1,
+		keep_user_content_length = !http.status_is_bodyless(r.status),
+	})
+	connection_send(conn, heading, proc(c: ^Connection, ok: bool) {
 		hs := c.hijack
 		if !ok || !connection_set_state(c, .Hijacked) {
 			hs.cb(hs.user_data, {}, nil, false)
@@ -93,6 +95,8 @@ response_hijack :: proc(r: ^Response, user_data: rawptr, cb: Hijack_Callback, on
 		}
 
 		// The request/response memory is not needed anymore.
+		response_run_finish_hooks(&c.loop.res, c.res_bytes_sent)
+		client := c.loop.req.client
 		free_all(virtual.arena_allocator(&c.temp_allocator))
 
 		buffered_raw := c.scanner.buf[c.scanner.start:c.scanner.end]
@@ -108,7 +112,7 @@ response_hijack :: proc(r: ^Response, user_data: rawptr, cb: Hijack_Callback, on
 		scanner_destroy(&c.scanner)
 		c.scanner = {}
 
-		h := Hijacked{socket = c.socket, client = c.loop.req.client, _conn = c}
+		h := Hijacked{socket = c.socket, client = client, _conn = c}
 		if t := c.tls; t != nil {
 			// The TLS session goes to the new owner, the rest of our TLS state is freed.
 			h.tls = {t.session}

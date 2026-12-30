@@ -10,9 +10,9 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
-import http "../.."
 import "../../client"
 import ws "../../websocket"
+import server "../../server"
 
 @(private="file")
 Client_Run :: struct {
@@ -72,8 +72,8 @@ run_until_closed :: proc(t: ^testing.T, r: ^Client_Run, loc := #caller_location)
 }
 
 @(private="file")
-ws_compressing_echo_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+ws_compressing_echo_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		ws.upgrade(req, res, {compression = true, max_message_size = 2 * mem.Megabyte, send_queue_limit = 16 * mem.Megabyte}, {
 			on_message = proc(c: ^ws.Conn, kind: ws.Message_Kind, data: []byte) {
 				ws.send(c, kind, data)
@@ -176,7 +176,7 @@ ws_client_handshake_failures :: proc(t: ^testing.T) {
 @(test)
 ws_compression_bomb :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
-	h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	h := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		ws.upgrade(req, res, {compression = true, max_message_size = 64 * 1024}, {
 			on_message = proc(c: ^ws.Conn, kind: ws.Message_Kind, data: []byte) { ws.send(c, kind, data) },
 		})

@@ -12,14 +12,14 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
-import http "../.."
 import "../../client"
 import "../../openssl"
 import ws "../../websocket"
+import server "../../server"
 
 @(private="file")
-s1_echo_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+s1_echo_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		ws.upgrade(req, res, {}, {
 			on_message = proc(c: ^ws.Conn, kind: ws.Message_Kind, data: []byte) {
 				ws.send(c, kind, data)
@@ -29,8 +29,8 @@ s1_echo_handler :: proc() -> http.Handler {
 }
 
 @(private="file")
-s1_quiet_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+s1_quiet_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		ws.upgrade(req, res, {}, {})
 	})
 }
@@ -140,8 +140,8 @@ Subproto_Probe :: struct {
 }
 
 @(private="file")
-s1_subproto_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+s1_subproto_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		// The caller's slice and strings are freed right after upgrade returns; the connection
 		// must keep its own copies through the whole handshake and lifetime.
 		subs := make([]string, 1, context.allocator)
@@ -195,7 +195,7 @@ stage1_ws_subprotocol_cloned :: proc(t: ^testing.T) {
 @(test)
 stage1_ws_truncated_deflate_rejected :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 15 * time.Second)
-	h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	h := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		ws.upgrade(req, res, {compression = true, max_message_size = 1 << 20}, {})
 	})
 	ts := server_start(t, h)
@@ -219,15 +219,15 @@ stage1_ws_truncated_deflate_rejected :: proc(t: ^testing.T) {
 S1_TLS_DIR :: #directory + "/testdata/tls/"
 
 @(private="file")
-s1_tls_opts :: proc(cert, key: string, reload := time.Duration(0)) -> http.Server_Opts {
-	opts := http.Default_Server_Opts
-	opts.tls = http.TLS_Opts{cert_file = cert, key_file = key, reload_interval = reload}
+s1_tls_opts :: proc(cert, key: string, reload := time.Duration(0)) -> server.Server_Opts {
+	opts := server.Default_Server_Opts
+	opts.tls = server.TLS_Opts{cert_file = cert, key_file = key, reload_interval = reload}
 	return opts
 }
 
 @(private="file")
-s1_tls_ws_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+s1_tls_ws_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		ws.upgrade(req, res, {}, {})
 	})
 }

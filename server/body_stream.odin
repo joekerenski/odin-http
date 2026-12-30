@@ -1,10 +1,12 @@
-package http
+package server
 
 import "core:bufio"
 import "core:log"
 import "core:mem/virtual"
 import "core:nbio"
 import "core:time"
+
+import http ".."
 
 /*
 Gets a piece of a streamed request body, see `body_stream`.
@@ -249,7 +251,7 @@ stream_on_scan :: proc(st: rawptr, token: string, err: bufio.Scanner_Error) {
 		stream_piece(st, transmute([]byte)token, done, nil)
 
 	case .Chunk_Size:
-		size, ok := parse_chunk_size_line(token)
+		size, ok := http.parse_chunk_size_line(token)
 		if !ok {
 			log.infof("Encountered an invalid chunk size when decoding a chunked body: %q", token)
 			stream_piece(st, nil, true, .Bad_Read_Count)

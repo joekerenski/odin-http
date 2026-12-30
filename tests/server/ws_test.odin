@@ -11,8 +11,8 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 
-import http "../.."
 import ws "../../websocket"
+import server "../../server"
 
 // --- A minimal raw WebSocket client for tests ---
 
@@ -129,8 +129,8 @@ close_payload :: proc(code: u16, reason := "") -> []byte {
 
 ws_echo_opts := ws.Opts{max_message_size = 64 * 1024}
 
-ws_echo_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+ws_echo_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		ws.upgrade(req, res, ws_echo_opts, {
 			on_message = proc(c: ^ws.Conn, kind: ws.Message_Kind, data: []byte) {
 				if kind == .Text && string(data) == "close-me" {
@@ -406,7 +406,7 @@ cross_ready: sync.Sema
 
 @(test)
 ws_send_from_other_thread :: proc(t: ^testing.T) {
-	h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	h := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		ws.upgrade(req, res, {}, {
 			on_open = proc(c: ^ws.Conn) {
 				cross_handle = ws.handle(c)
@@ -451,7 +451,7 @@ bcast_ready: sync.Sema
 @(test)
 ws_broadcast_large_fanout :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
-	h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	h := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		ws.upgrade(req, res, {send_queue_limit = 256 * mem.Megabyte}, {
 			on_open = proc(c: ^ws.Conn) {
 				bcast_handle = ws.handle(c)

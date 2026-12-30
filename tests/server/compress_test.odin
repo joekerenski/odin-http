@@ -7,6 +7,8 @@ import "core:time"
 
 import http "../.."
 import "../../client"
+import server "../../server"
+import middleware "../../middleware"
 
 @(test)
 server_gzip_compression :: proc(t: ^testing.T) {
@@ -20,27 +22,27 @@ server_gzip_compression :: proc(t: ^testing.T) {
 		items: [32]string,
 	}
 
-	inner := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	inner := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		switch req.url.path {
 		case "/text":
-			http.respond_plain(res, strings.repeat("compress me please! ", 200, context.temp_allocator))
+			server.respond_plain(res, strings.repeat("compress me please! ", 200, context.temp_allocator))
 		case "/json":
 			p: Payload
 			p.msg = "hello compressed json"
 			for &it in p.items { it = "repeated json element value for compression" }
-			http.respond_json(res, p)
+			server.respond_json(res, p)
 		case "/small":
-			http.respond_plain(res, "tiny")
+			server.respond_plain(res, "tiny")
 		case "/png":
 			res.status = .OK
 			http.headers_set_content_type(&res.headers, "image/png")
-			http.body_set(res, strings.repeat("not really png bytes ", 200, context.temp_allocator))
-			http.respond(res)
+			server.body_set(res, strings.repeat("not really png bytes ", 200, context.temp_allocator))
+			server.respond(res)
 		case:
-			http.respond(res, http.Status.Not_Found)
+			server.respond(res, http.Status.Not_Found)
 		}
 	})
-	compressed := http.compress(&inner)
+	compressed := middleware.compress(&inner)
 
 	ts := server_start(t, compressed)
 	defer server_stop(ts)

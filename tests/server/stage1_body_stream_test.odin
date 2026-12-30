@@ -12,6 +12,10 @@ import "core:testing"
 import "core:time"
 
 import http "../.."
+import server "../../server"
+import middleware "../../middleware"
+import static "../../static"
+import multipart "../../multipart"
 
 // --- body: chunked decoding, url encoded form, body_stream/response_stream ---
 
@@ -41,20 +45,20 @@ stage1_chunked_many_tiny_chunks_iterative :: proc(t: ^testing.T) {
 	context.allocator = quarantine_allocator(&q)
 
 	Count_State :: struct {
-		req: ^http.Request,
-		res: ^http.Response,
+		req: ^server.Request,
+		res: ^server.Response,
 		out: [32]byte,
 	}
-	h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	h := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		st := new(Count_State, context.temp_allocator)
 		st.req, st.res = req, res
-		http.body(req, 2 << 20, st, proc(ud: rawptr, b: http.Body, err: http.Body_Error) {
+		server.body(req, 2 << 20, st, proc(ud: rawptr, b: server.Body, err: server.Body_Error) {
 			st := (^Count_State)(ud)
 			if err != nil {
-				http.respond(st.res, http.body_error_status(err))
+				server.respond(st.res, server.body_error_status(err))
 				return
 			}
-			http.respond_plain(st.res, fmt.bprintf(st.out[:], "%i", len(b)))
+			server.respond_plain(st.res, fmt.bprintf(st.out[:], "%i", len(b)))
 		})
 	})
 	ts := server_start(t, h)
@@ -75,7 +79,7 @@ stage1_chunked_many_tiny_chunks_iterative :: proc(t: ^testing.T) {
 @(test)
 stage1_body_url_encoded :: proc(t: ^testing.T) {
 	// Split on the first '=', '+' -> space, percent decoding.
-	got, ok := http.body_url_encoded("a=b=c&plus=hello+world&pct=%41%42&empty=&flag", context.temp_allocator)
+	got, ok := server.body_url_encoded("a=b=c&plus=hello+world&pct=%41%42&empty=&flag", context.temp_allocator)
 	testing.expect(t, ok)
 	if !ok { return }
 	testing.expect_value(t, got["a"], "b=c")
@@ -89,7 +93,7 @@ stage1_body_url_encoded :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, runtime.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
-	_, bok := http.body_url_encoded("a=1&b=2&bad=%zz&c=3", mem.tracking_allocator(&track))
+	_, bok := server.body_url_encoded("a=1&b=2&bad=%zz&c=3", mem.tracking_allocator(&track))
 	testing.expect(t, !bok)
 	testing.expectf(t, len(track.allocation_map) == 0, "leaked %v allocations", len(track.allocation_map))
 }
@@ -102,42 +106,42 @@ stage1_response_stream_bodyless_and_cap :: proc(t: ^testing.T) {
 
 	Full :: struct { hit: bool }
 	full := new(Full, context.temp_allocator)
-	h := http.Handler{
+	h := server.Handler{
 		user_data = full,
-		handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
+		handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
 			switch req.url.path {
 			case "/204":
-				s := http.response_stream(res, .No_Content)
-				_ = http.response_stream_write_string(s, "must-not-appear")
-				http.response_stream_end(s)
+				s := server.response_stream(res, .No_Content)
+				_ = server.response_stream_write_string(s, "must-not-appear")
+				server.response_stream_end(s)
 			case "/304":
-				s := http.response_stream(res, .Not_Modified)
-				_ = http.response_stream_write_string(s, "must-not-appear")
-				http.response_stream_end(s)
+				s := server.response_stream(res, .Not_Modified)
+				_ = server.response_stream_write_string(s, "must-not-appear")
+				server.response_stream_end(s)
 			case "/cl":
-				http.headers_set_unsafe(&res.headers, "content-length", "999")
-				s := http.response_stream(res, .OK)
-				_ = http.response_stream_write_string(s, "abc")
-				http.response_stream_end(s)
+				http.headers_set(&res.headers, "content-length", "999")
+				s := server.response_stream(res, .OK)
+				_ = server.response_stream_write_string(s, "abc")
+				server.response_stream_end(s)
 			case "/head":
-				s := http.response_stream(res, .OK)
-				_ = http.response_stream_write_string(s, "abc")
-				http.response_stream_end(s)
+				s := server.response_stream(res, .OK)
+				_ = server.response_stream_write_string(s, "abc")
+				server.response_stream_end(s)
 			case "/cap":
 				f := (^Full)(h.user_data)
-				s := http.response_stream(res, .OK, {max_buffer = 128})
+				s := server.response_stream(res, .OK, {max_buffer = 128})
 				big: [256]byte
 				for &c in big { c = 'x' }
-				if http.response_stream_write(s, big[:]) == .Queue_Full { f.hit = true }
-				http.response_stream_end(s)
+				if server.response_stream_write(s, big[:]) == .Queue_Full { f.hit = true }
+				server.response_stream_end(s)
 			case "/sse":
-				s := http.sse_start(res)
-				_ = http.sse_comment(s, "hi")
-				http.response_stream_end(s)
+				s := server.sse_start(res)
+				_ = server.sse_comment(s, "hi")
+				server.response_stream_end(s)
 			case "/ping":
-				http.respond_plain(res, "pong")
+				server.respond_plain(res, "pong")
 			case:
-				http.respond_plain(res, "nope")
+				server.respond_plain(res, "nope")
 			}
 		},
 	}
@@ -176,38 +180,38 @@ stage1_response_stream_with_body_stream :: proc(t: ^testing.T) {
 	q: Quarantine
 	context.allocator = quarantine_allocator(&q)
 
-	h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	h := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		switch req.url.path {
 		case "/early":
-			http.body_stream(req, -1, res, proc(ud: rawptr, data: []byte, done: bool, err: http.Body_Error) {
-				r := (^http.Response)(ud)
-				s := http.response_stream(r, .OK)
-				_ = http.response_stream_write_string(s, "early")
-				http.response_stream_end(s)
+			server.body_stream(req, -1, res, proc(ud: rawptr, data: []byte, done: bool, err: server.Body_Error) {
+				r := (^server.Response)(ud)
+				s := server.response_stream(r, .OK)
+				_ = server.response_stream_write_string(s, "early")
+				server.response_stream_end(s)
 			})
 		case "/expect":
-			http.body_stream(req, -1, res, proc(ud: rawptr, data: []byte, done: bool, err: http.Body_Error) {
-				http.respond((^http.Response)(ud), .Bad_Request)
+			server.body_stream(req, -1, res, proc(ud: rawptr, data: []byte, done: bool, err: server.Body_Error) {
+				server.respond((^server.Response)(ud), .Bad_Request)
 			})
-			s := http.response_stream(res, .OK)
-			_ = http.response_stream_write_string(s, "early")
-			http.response_stream_end(s)
+			s := server.response_stream(res, .OK)
+			_ = server.response_stream_write_string(s, "early")
+			server.response_stream_end(s)
 		case "/body-active":
-			http.body(req, -1, res, proc(ud: rawptr, b: http.Body, err: http.Body_Error) {
-				http.respond((^http.Response)(ud), .Bad_Request)
+			server.body(req, -1, res, proc(ud: rawptr, b: server.Body, err: server.Body_Error) {
+				server.respond((^server.Response)(ud), .Bad_Request)
 			})
-			s := http.response_stream(res, .OK)
-			_ = http.response_stream_write_string(s, "early")
-			http.response_stream_end(s)
+			s := server.response_stream(res, .OK)
+			_ = server.response_stream_write_string(s, "early")
+			server.response_stream_end(s)
 		case "/body-expect":
-			http.body(req, -1, res, proc(ud: rawptr, b: http.Body, err: http.Body_Error) {
-				http.respond((^http.Response)(ud), .Bad_Request)
+			server.body(req, -1, res, proc(ud: rawptr, b: server.Body, err: server.Body_Error) {
+				server.respond((^server.Response)(ud), .Bad_Request)
 			})
-			s := http.response_stream(res, .OK)
-			_ = http.response_stream_write_string(s, "early")
-			http.response_stream_end(s)
+			s := server.response_stream(res, .OK)
+			_ = server.response_stream_write_string(s, "early")
+			server.response_stream_end(s)
 		case "/ping":
-			http.respond_plain(res, "pong")
+			server.respond_plain(res, "pong")
 		}
 	})
 	ts := server_start(t, h)
@@ -268,37 +272,36 @@ stage1_response_stream_with_body_stream :: proc(t: ^testing.T) {
 stage1_response_bodyless_and_headers :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 
-	h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	h := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		switch req.url.path {
 		case "/204":
 			res.status = .No_Content
-			http.body_set(res, "secret204")
-			http.respond(res)
+			server.body_set(res, "secret204")
+			server.respond(res)
 		case "/304":
 			res.status = .Not_Modified
-			http.body_set(res, "secret304")
-			http.respond(res)
+			server.body_set(res, "secret304")
+			server.respond(res)
 		case "/102":
 			res.status = .Processing
-			http.body_set(res, "secret102")
-			http.respond(res)
+			server.body_set(res, "secret102")
+			server.respond(res)
 		case "/204-late":
 			res.status = .OK
-			http.body_set(res, "secretlate")
-			http.response_status(res, .No_Content)
-			http.respond(res)
+			server.body_set(res, "secretlate")
+			server.response_status(res, .No_Content)
+			server.respond(res)
 		case "/501":
-			http.respond(res, .Not_Implemented)
+			server.respond(res, .Not_Implemented)
 		case "/writer":
-			http.headers_set_unsafe(&res.headers, "content-length", "999")
+			http.headers_set(&res.headers, "content-length", "999")
 			res.status = .OK
-			rw: http.Response_Writer
-			buf: [64]byte
-			w := http.response_writer_init(&rw, res, buf[:])
+			w := server.response_writer(res)
 			io.write_string(w, "abc")
 			io.close(w)
+			server.respond(res)
 		case "/ping":
-			http.respond_plain(res, "pong")
+			server.respond_plain(res, "pong")
 		}
 	})
 	ts := server_start(t, h)
@@ -326,9 +329,9 @@ stage1_response_bodyless_and_headers :: proc(t: ^testing.T) {
 	resp = roundtrip(ts, "GET /501 HTTP/1.1\r\nHost: x\r\n\r\n")
 	testing.expectf(t, status_of(resp) == 501 && strings.contains(resp, "date: "), "501: %q", resp)
 
-	// response_writer_init deletes a pre-set Content-Length.
+	// response_writer produces an exact Content-Length, replacing a pre-set one.
 	resp = roundtrip(ts, "GET /writer HTTP/1.1\r\nHost: x\r\n\r\n")
-	testing.expectf(t, status_of(resp) == 200 && strings.contains(resp, "transfer-encoding: chunked") && !strings.contains(resp, "content-length"),
+	testing.expectf(t, status_of(resp) == 200 && strings.contains(resp, "content-length: 3") && !strings.contains(resp, "transfer-encoding") && strings.has_suffix(resp, "\r\n\r\nabc"),
 		"writer: %q", resp)
 }
 
@@ -356,33 +359,33 @@ stage1_static_hardening :: proc(t: ^testing.T) {
 	_ = os.symlink("a.txt", stage1_join(www_heap, "inside.txt"))
 
 	// dir_resolve refuses escaping symlinks but allows ones staying inside target.
-	if got, ok := http.dir_resolve("/static", www_heap, "/static/escape.txt", context.temp_allocator); ok {
+	if got, ok := static.dir_resolve("/static", www_heap, "/static/escape.txt", false, context.temp_allocator); ok {
 		testing.expectf(t, false, "escape resolved to %q", got)
 	}
-	if _, ok := http.dir_resolve("/static", www_heap, "/static/inside.txt", context.temp_allocator); !ok {
+	if _, ok := static.dir_resolve("/static", www_heap, "/static/inside.txt", false, context.temp_allocator); !ok {
 		testing.expectf(t, false, "inside link rejected")
 	}
 
 	Serve :: struct { root: string }
 	srv := new(Serve, context.temp_allocator)
 	srv.root = www_heap
-	h := http.Handler{
+	h := server.Handler{
 		user_data = srv,
-		handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
+		handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
 			s := (^Serve)(h.user_data)
 			switch req.url.path {
 			case "/missing":
-				http.respond_file(res, stage1_join(s.root, "missing.txt"))
+				static.serve_file(res, stage1_join(s.root, "missing.txt"))
 			case "/scribble":
 				buf: [512]byte
 				full := stage1_join(s.root, "a.txt")
 				n := copy(buf[:], full)
-				http.respond_file(res, string(buf[:n]))
+				static.serve_file(res, string(buf[:n]))
 				for &b in buf { b = 'X' }
 			case "/secret":
-				http.respond_file(res, stage1_join(s.root, "a.txt"))
+				static.serve_file(res, stage1_join(s.root, "a.txt"))
 			case:
-				http.respond_dir(res, "/static", s.root, req.url.raw)
+				static.serve_dir(res, "/static", s.root, req.url.raw)
 			}
 		},
 	}
@@ -430,29 +433,29 @@ stage1_compress_edge_cases :: proc(t: ^testing.T) {
 	text := strings.repeat("compress me please! ", 200, context.temp_allocator)
 	Ctx :: struct { text: string }
 	ctx := Ctx{text}
-	inner := http.Handler{
+	inner := server.Handler{
 		user_data = &ctx,
-		handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
+		handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
 			body_text := (^Ctx)(h.user_data).text
 			switch req.url.path {
 			case "/206":
 				res.status = .Partial_Content
 				http.headers_set_content_type(&res.headers, "text/plain")
-				http.body_set(res, body_text)
-				http.respond(res)
+				server.body_set(res, body_text)
+				server.respond(res)
 			case "/no-transform":
-				http.headers_set_unsafe(&res.headers, "cache-control", "no-cache, no-transform")
-				http.respond_plain(res, body_text)
+				http.headers_set(&res.headers, "cache-control", "no-cache, no-transform")
+				server.respond_plain(res, body_text)
 			case "/strong-etag":
-				http.headers_set_unsafe(&res.headers, "etag", "\"strong\"")
-				http.respond_plain(res, body_text)
+				http.headers_set(&res.headers, "etag", "\"strong\"")
+				server.respond_plain(res, body_text)
 			case "/weak-etag":
-				http.headers_set_unsafe(&res.headers, "etag", "W/\"weak\"")
-				http.respond_plain(res, body_text)
+				http.headers_set(&res.headers, "etag", "W/\"weak\"")
+				server.respond_plain(res, body_text)
 			}
 		},
 	}
-	ts := server_start(t, http.compress(&inner))
+	ts := server_start(t, middleware.compress(&inner))
 	defer server_stop(ts)
 
 	for path in ([]string{"/206", "/no-transform", "/strong-etag"}) {
@@ -466,8 +469,8 @@ stage1_compress_edge_cases :: proc(t: ^testing.T) {
 // --- multipart.odin edge cases ---
 
 @(private="file")
-stage1_mp_request :: proc(content_type: string) -> (req: http.Request) {
-	http.request_init(&req, context.temp_allocator)
+stage1_mp_request :: proc(content_type: string) -> (req: server.Request) {
+	server.request_init(&req, context.temp_allocator)
 	http.headers_set(&req.headers, "content-type", content_type)
 	return
 }
@@ -492,7 +495,7 @@ stage1_multipart_fixes :: proc(t: ^testing.T) {
 		stage1_mp_part("Content-Disposition: form-data; name=\"a\"\r\n", data),
 		"--Stage1Boundary--\r\n",
 	}, context.temp_allocator)
-	fields, perr := http.multipart_parse(&req, body, allocator = context.temp_allocator)
+	fields, perr := multipart.multipart_parse(&req, body, allocator = context.temp_allocator)
 	testing.expectf(t, perr == nil && len(fields) == 1, "err=%v len=%v", perr, len(fields))
 	if len(fields) == 1 {
 		testing.expect_value(t, fields[0].name, "a")
@@ -506,7 +509,7 @@ stage1_multipart_fixes :: proc(t: ^testing.T) {
 		"--Stage1Boundary\r\nContent-Disposition: form-data; name=\"f\"; filename=\"fallback.txt\"; filename*=UTF-8''%E2%82%AC%20rates.txt\r\n\r\ntwo\r\n",
 		"--Stage1Boundary--\r\n",
 	}, context.temp_allocator)
-	fields2, err2 := http.multipart_parse(&req2, body2, allocator = context.temp_allocator)
+	fields2, err2 := multipart.multipart_parse(&req2, body2, allocator = context.temp_allocator)
 	testing.expectf(t, err2 == nil && len(fields2) == 2, "err=%v len=%v", err2, len(fields2))
 	if len(fields2) == 2 {
 		testing.expect_value(t, fields2[0].name, "a\"b")
@@ -526,7 +529,7 @@ stage1_multipart_fixes :: proc(t: ^testing.T) {
 		"--Stage1Boundary\r\nContent-Disposition: attachment; name=\"bad\"\r\n\r\nx\r\n",
 		"--Stage1Boundary--\r\n",
 	}, context.temp_allocator)
-	_, berr := http.multipart_parse(&req3, bad, allocator = mem.tracking_allocator(&track))
+	_, berr := multipart.multipart_parse(&req3, bad, allocator = mem.tracking_allocator(&track))
 	testing.expect(t, berr != nil)
 	testing.expectf(t, len(track.allocation_map) == 0, "leaked %v allocations on error", len(track.allocation_map))
 }

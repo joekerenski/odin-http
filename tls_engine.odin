@@ -68,6 +68,12 @@ TLS_Result :: enum u8 {
 	Failed,
 }
 
+// A TLS session taken over from the HTTP server, e.g. by `response_hijack` (WebSockets): the new
+// owner reads/writes through `session` with the installed `tls_engine` and eventually frees it.
+Hijacked_TLS :: struct {
+	session: TLS_Session,
+}
+
 // The installed engine, set by importing one (see `TLS_Engine`).
 tls_engine: ^TLS_Engine
 

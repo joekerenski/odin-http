@@ -11,12 +11,13 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
-import http "../.."
+import server "../../server"
+import multipart "../../multipart"
 
 @(private="file")
 Mp :: struct {
-	req:   ^http.Request,
-	res:   ^http.Response,
+	req:   ^server.Request,
+	res:   ^server.Response,
 	async: bool,
 	out:   strings.Builder,
 	n:     int,
@@ -30,27 +31,27 @@ splits it in memory. Responds with a line per part: "name|filename|content-type|
 the error's status when it fails.
 */
 @(private="file")
-multipart_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+multipart_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		mp := new(Mp, context.temp_allocator)
 		mp^ = {req = req, res = res, async = req.url.path == "/mp-async"}
 		mp.out = strings.builder_make(context.temp_allocator)
 
 		if req.url.path == "/mp-parse" {
-			http.body(req, -1, mp, proc(mp: rawptr, body: http.Body, err: http.Body_Error) {
+			server.body(req, -1, mp, proc(mp: rawptr, body: server.Body, err: server.Body_Error) {
 				mp := (^Mp)(mp)
-				if err != nil { http.respond(mp.res, http.body_error_status(err)); return }
-				fields, perr := http.multipart_parse(mp.req, body)
-				if perr != nil { http.respond(mp.res, http.multipart_error_status(perr)); return }
+				if err != nil { server.respond(mp.res, server.body_error_status(err)); return }
+				fields, perr := multipart.multipart_parse(mp.req, body)
+				if perr != nil { server.respond(mp.res, multipart.multipart_error_status(perr)); return }
 				for f in fields {
 					fmt.sbprintf(&mp.out, "%s|%s|%s|%i|%x\n", f.name, f.filename, f.content_type, len(f.data), hash.fnv64a(transmute([]byte)f.data))
 				}
-				http.respond_plain(mp.res, strings.to_string(mp.out))
+				server.respond_plain(mp.res, strings.to_string(mp.out))
 			})
 			return
 		}
 
-		http.multipart_stream(req, -1, mp, proc(mp: rawptr, event: http.Multipart_Event, part: ^http.Multipart_Part, data: []byte, err: http.Multipart_Error) {
+		multipart.multipart_stream(req, -1, mp, proc(mp: rawptr, event: multipart.Multipart_Event, part: ^multipart.Multipart_Part, data: []byte, err: multipart.Multipart_Error) {
 			mp := (^Mp)(mp)
 			switch event {
 			case .Part:
@@ -64,17 +65,17 @@ multipart_handler :: proc() -> http.Handler {
 				fmt.sbprintf(&mp.out, "%s|%s|%s|%i|%x\n", part.name, part.filename, part.content_type, mp.n, mp.sum)
 			case .Done:
 				if err != nil {
-					http.respond(mp.res, http.multipart_error_status(err))
+					server.respond(mp.res, multipart.multipart_error_status(err))
 				} else {
-					http.respond_plain(mp.res, strings.to_string(mp.out))
+					server.respond_plain(mp.res, strings.to_string(mp.out))
 				}
 				return
 			}
 			if mp.async {
-				nbio.timeout_poly(time.Millisecond, mp, proc(_: ^nbio.Operation, mp: ^Mp) { http.multipart_next(mp.req) })
+				nbio.timeout_poly(time.Millisecond, mp, proc(_: ^nbio.Operation, mp: ^Mp) { multipart.multipart_next(mp.req) })
 				return
 			}
-			http.multipart_next(mp.req)
+			multipart.multipart_next(mp.req)
 		})
 	})
 }

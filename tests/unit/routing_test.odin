@@ -1,25 +1,28 @@
 package tests_unit
 
 import "core:testing"
-import "core:time"
 
 import http "../.."
+import router "../../router"
+import server "../../server"
 
 @(private="file")
-noop := http.Handler{handle = proc(_: ^http.Handler, _: ^http.Request, _: ^http.Response) {}}
+noop :: proc() -> server.Handler {
+	return server.handler(proc(_: ^server.Request, _: ^server.Response) {})
+}
 
 @(test)
 segment_routes :: proc(t: ^testing.T) {
-	r: http.Router
-	http.router_init(&r)
-	defer http.router_destroy(&r)
+	r: router.Router
+	router.router_init(&r)
+	defer router.router_destroy(&r)
 
-	http.route_get(&r, "/", noop)
-	http.route_get(&r, "/users/:id", noop)
-	http.route_get(&r, "/users/:id/comments/:cid", noop)
-	http.route_get(&r, "/dir/", noop)
-	http.route_get(&r, "/static/*path", noop)
-	http.route_post(&r, "/users", noop)
+	testing.expect(t, router.route_get(&r, "/", noop()) == .None)
+	testing.expect(t, router.route_get(&r, "/users/:id", noop()) == .None)
+	testing.expect(t, router.route_get(&r, "/users/:id/comments/:cid", noop()) == .None)
+	testing.expect(t, router.route_get(&r, "/dir/", noop()) == .None)
+	testing.expect(t, router.route_get(&r, "/static/*path", noop()) == .None)
+	testing.expect(t, router.route_post(&r, "/users", noop()) == .None)
 
 	Case :: struct { method: http.Method, path, pattern: string, params: []string }
 	cases := []Case{
@@ -44,7 +47,7 @@ segment_routes :: proc(t: ^testing.T) {
 		{.Put, "/users", "", nil},
 	}
 	for c in cases {
-		route, params, ok := http.router_match(&r, c.method, c.path)
+		route, params, ok := router.router_match(&r, c.method, c.path, context.temp_allocator)
 		if c.pattern == "" {
 			testing.expectf(t, !ok, "%v %q matched %q", c.method, c.path, route.pattern if ok else "")
 			continue
@@ -57,29 +60,4 @@ segment_routes :: proc(t: ^testing.T) {
 			}
 		}
 	}
-}
-
-@(test)
-pattern_routes_are_bounded :: proc(t: ^testing.T) {
-	r: http.Router
-	http.router_init(&r)
-	defer http.router_destroy(&r)
-
-	// Pathological backtracking pattern.
-	http.route_add_pattern(&r, .Get, "/(.*)/(.*)/edit", noop)
-
-	_, params, ok := http.router_match(&r, .Get, "/a/b/edit")
-	testing.expect(t, ok && len(params) == 2 && params[0] == "a" && params[1] == "b")
-
-	// 8000 slashes: without the length cap this takes seconds.
-	path := make([]byte, 8000, context.temp_allocator)
-	for &b in path { b = '/' }
-	start := time.tick_now()
-	_, _, ok = http.router_match(&r, .Get, string(path))
-	testing.expect(t, !ok)
-	testing.expectf(t, time.tick_since(start) < 50 * time.Millisecond, "took %v", time.tick_since(start))
-
-	// Invalid UTF-8 doesn't match (and doesn't log errors).
-	_, _, ok = http.router_match(&r, .Get, "/\xff/x/edit")
-	testing.expect(t, !ok)
 }

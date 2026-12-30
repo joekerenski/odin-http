@@ -6,10 +6,10 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
-import http "../.."
+import server "../../server"
 
-fast_opts :: proc() -> http.Server_Opts {
-	opts := http.Default_Server_Opts
+fast_opts :: proc() -> server.Server_Opts {
+	opts := server.Default_Server_Opts
 	opts.idle_timeout      = 300 * time.Millisecond
 	opts.header_timeout    = 300 * time.Millisecond
 	opts.body_read_timeout = 300 * time.Millisecond
@@ -113,8 +113,8 @@ slow_but_steady_body_is_fine :: proc(t: ^testing.T) {
 
 @(test)
 write_timeout_when_client_stops_reading :: proc(t: ^testing.T) {
-	big := http.handler(proc(_: ^http.Request, res: ^http.Response) {
-		http.respond_plain(res, strings.repeat("x", 64 << 20, context.temp_allocator))
+	big := server.handler(proc(_: ^server.Request, res: ^server.Response) {
+		server.respond_plain(res, strings.repeat("x", 64 << 20, context.temp_allocator))
 	})
 	ts := server_start(t, big, fast_opts())
 	defer server_stop(ts)
@@ -132,7 +132,7 @@ write_timeout_when_client_stops_reading :: proc(t: ^testing.T) {
 
 @(test)
 max_connections_pauses_accept :: proc(t: ^testing.T) {
-	opts := http.Default_Server_Opts
+	opts := server.Default_Server_Opts
 	opts.max_connections = 2
 	ts := server_start(t, echo_handler(), opts)
 	defer server_stop(ts)
@@ -157,7 +157,7 @@ max_connections_pauses_accept :: proc(t: ^testing.T) {
 @(test)
 shutdown_with_active_connection :: proc(t: ^testing.T) {
 	// A handler that never responds: shutdown must still finish, after shutdown_timeout.
-	hang := http.handler(proc(_: ^http.Request, _: ^http.Response) {})
+	hang := server.handler(proc(_: ^server.Request, _: ^server.Response) {})
 	opts := fast_opts()
 	opts.shutdown_timeout = 300 * time.Millisecond
 	// The abandoned connection's memory is leaked on purpose (the handler may still hold the

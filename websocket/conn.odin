@@ -15,7 +15,7 @@ import "core:net"
 import "core:strings"
 import "core:time"
 
-import http ".."
+import server "../server"
 
 Opts :: struct {
 	// Largest message (after reassembling fragments and decompressing) accepted, bigger ones close
@@ -47,7 +47,7 @@ Opts :: struct {
 	// requests with an Origin are only accepted if it names the same host as the Host header
 	// (browsers always send Origin, so this blocks cross-site WebSocket hijacking); requests without
 	// one are accepted. Use `allow_any_origin` to accept everything.
-	check_origin:      proc(req: ^http.Request, origin: string) -> bool,
+	check_origin:      proc(req: ^server.Request, origin: string) -> bool,
 }
 
 Message_Kind :: enum u8 {
@@ -114,7 +114,7 @@ Conn :: struct {
 	_temp:         mem.Allocator,
 	// Closes the socket and frees what the role owns, right before `c` is freed.
 	_release:      proc(c: ^Conn),
-	_h:            http.Hijacked,
+	_h:            server.Hijacked,
 	_client:       ^Client_State,
 	// Client wss:// connections, see tls.odin.
 	_tls:               ^Tls,

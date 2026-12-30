@@ -1,23 +1,24 @@
-package http
+/*
+multipart/form-data bodies (RFC 7578): what an HTML form with a file input
+(`enctype="multipart/form-data"`) sends. Each part is a form field: headers (Content-Disposition with
+the field's name, and a filename for files) and its content.
+
+`multipart_stream` reads such a body as it arrives, on top of `server.body_stream`, so files of any
+size pass through without being held in memory. `multipart_parse` splits a body that is in memory
+already (read with `server.body`), for small forms. `Writer` builds valid multipart/form-data bodies
+for HTTP clients.
+*/
+package multipart
 
 import "base:runtime"
 
 import "core:bufio"
 import "core:bytes"
 import "core:io"
-import "core:mem/virtual"
-import "core:net"
 import "core:strings"
 
-/*
-multipart/form-data bodies (RFC 7578): what an HTML form with a file input (`enctype="multipart/form-data"`)
-sends. Each part is a form field: headers (Content-Disposition with the field's name, and a filename
-for files) and its content.
-
-`multipart_stream` reads such a body as it arrives, on top of `body_stream`, so files of any size
-pass through without being held in memory. `multipart_parse` splits a body that is in memory already
-(read with `body`), for small forms.
-*/
+import http ".."
+import server "../server"
 
 Multipart_Event :: enum u8 {
 	// A new part starts: `part` has its headers.
@@ -50,7 +51,7 @@ Multipart_Parse_Error :: enum u8 {
 
 Multipart_Part :: struct {
 	// The part's header fields, lower-case names. Read-only.
-	headers:      Headers,
+	headers:      http.Headers,
 	// The form field's name, from Content-Disposition.
 	name:         string,
 	// The file's name as the client sent it (a file input), "" for other fields. Never use it as a
@@ -79,47 +80,46 @@ Default_Multipart_Opts :: Multipart_Opts {
 
 /*
 Gets the next event of a multipart body, see `multipart_stream`. `part` is the current part (valid
-until the response is sent). `data` (for `.Data`) is valid until `multipart_next` is called or the
-response is sent.
+until the response is sent). `data` (for `.Data`) is valid until `multipart_stream_next` is called
+or the response is sent.
 */
 Multipart_Callback :: #type proc(user_data: rawptr, event: Multipart_Event, part: ^Multipart_Part, data: []byte, err: Multipart_Error)
 
 /*
-Reads a multipart/form-data body as it arrives, part by part, see `body_stream`, which this builds
-on: `cb` gets the first event, then nothing happens until `multipart_next` is called, which gets the
-next one to `cb`. For each part: `.Part`, its content in `.Data` pieces (none for an empty part),
-`.Part_End`; after the last part `.Done`. An error ends it with `.Done` and `err` set: respond (see
-`multipart_error_status`), the connection is closed after that.
+Reads a multipart/form-data body as it arrives, part by part, see `server.body_stream`, which this
+builds on: `cb` gets the first event, then nothing happens until `multipart_stream_next` is called,
+which gets the next one to `cb`. For each part: `.Part`, its content in `.Data` pieces (none for an
+empty part), `.Part_End`; after the last part `.Done`. An error ends it with `.Done` and `err` set:
+respond (see `multipart_error_status`), the connection is closed after that.
 
 `max_length` limits the body's total size, -1 for no limit. The handler may respond at any point,
-the rest of the body is then dealt with like for `body_stream`.
+the rest of the body is then dealt with like for `server.body_stream`.
 
 Example, storing files as they come (error handling and the writing itself shortened):
 
-	http.multipart_stream(req, 1 * mem.Gigabyte, up, proc(up: rawptr, event: http.Multipart_Event, part: ^http.Multipart_Part, data: []byte, err: http.Multipart_Error) {
+	multipart.multipart_stream(req, 1 * mem.Gigabyte, up, proc(up: rawptr, event: multipart.Multipart_Event, part: ^multipart.Multipart_Part, data: []byte, err: multipart.Multipart_Error) {
 		up := (^Upload)(up)
 		switch event {
 		case .Part:     if part.filename != "" { start_file(up, part.name) }
-		case .Data:     write(up, data) // then `http.multipart_next(up.req)` once written
+		case .Data:     write(up, data) // then `multipart.multipart_stream_next(up.req)` once written
 		                return
 		case .Part_End: finish_file(up)
 		case .Done:
-			http.respond(up.res, http.Status.Created if err == nil else http.multipart_error_status(err))
+			server.respond(up.res, http.Status.Created if err == nil else multipart.multipart_error_status(err))
 			return
 		}
-		http.multipart_next(up.req)
+		multipart.multipart_stream_next(up.req)
 	})
 */
-multipart_stream :: proc(req: ^Request, max_length: int, user_data: rawptr, cb: Multipart_Callback, opts := Default_Multipart_Opts, loc := #caller_location) {
+multipart_stream :: proc(req: ^server.Request, max_length: int, user_data: rawptr, cb: Multipart_Callback, opts := Default_Multipart_Opts, loc := #caller_location) {
 	assert(cb != nil, "multipart_stream needs a callback", loc)
-	conn := req._scanner.connection
-	context.temp_allocator = virtual.arena_allocator(&conn.temp_allocator)
+	context.temp_allocator = server.request_arena(req)
 
 	m := new(Multipart_Stream, context.temp_allocator)
 	m.req       = req
 	m.cb        = cb
 	m.user_data = user_data
-	req._multipart = m
+	server.request_local_set(req, MULTIPART_LOCAL_KEY, m)
 
 	boundary, ok := multipart_boundary(req.headers)
 	if !ok {
@@ -130,31 +130,33 @@ multipart_stream :: proc(req: ^Request, max_length: int, user_data: rawptr, cb: 
 	}
 	multipart_parser_init(&m.p, boundary, opts, context.temp_allocator)
 
-	body_stream(req, max_length, m, multipart_on_piece, loc)
+	server.body_stream(req, max_length, m, multipart_on_piece, loc)
 }
 
-/*
-Gets the next event to the callback given to `multipart_stream`. Does nothing once it's done or the
-response was sent.
-*/
-multipart_next :: proc(req: ^Request) {
-	m := req._multipart
+// Gets the next event to the callback given to `multipart_stream`. Does nothing once it's done or
+// the response was sent.
+multipart_stream_next :: proc(req: ^server.Request) {
+	m_raw, has := server.request_local_get(req, MULTIPART_LOCAL_KEY)
+	if !has { return }
+	m := (^Multipart_Stream)(m_raw)
 	if m == nil || m.finished { return }
-	if st := req._stream; st != nil && st.abandoned { return }
 	if m.in_cb {
 		m.want_next = true
 		return
 	}
 	if m.driving { return }
-	context.temp_allocator = virtual.arena_allocator(&req._scanner.connection.temp_allocator)
+	context.temp_allocator = server.request_arena(req)
 	multipart_drive(m)
 }
 
+// Alias for `multipart_stream_next`.
+multipart_next :: multipart_stream_next
+
 // Returns an appropriate status code for the given multipart error.
-multipart_error_status :: proc(err: Multipart_Error) -> Status {
+multipart_error_status :: proc(err: Multipart_Error) -> http.Status {
 	switch e in err {
-	case io.Error:                  return body_error_status(e)
-	case bufio.Scanner_Extra_Error: return body_error_status(e)
+	case io.Error:                  return server.body_error_status(e)
+	case bufio.Scanner_Extra_Error: return server.body_error_status(e)
 	case Multipart_Parse_Error:
 		switch e {
 		case .None:              return .OK
@@ -177,17 +179,17 @@ Multipart_Field :: struct {
 }
 
 /*
-Splits a multipart/form-data body that is in memory (e.g. read with `body`) into its parts, with
-the boundary from the request's Content-Type. Names, headers and the field list are allocated with
-`allocator`, the data are slices of `body`.
+Splits a multipart/form-data body that is in memory (e.g. read with `server.body`) into its parts,
+with the boundary from the request's Content-Type. Names, headers and the field list are allocated
+with `allocator`, the data are slices of `body`. Free the result with `multipart_fields_destroy`
+(when not using the temporary/arena allocator).
 */
-multipart_parse :: proc(req: ^Request, body: Body, opts := Default_Multipart_Opts, allocator := context.temp_allocator) -> (fields: []Multipart_Field, err: Multipart_Error) {
+multipart_parse :: proc(req: ^server.Request, body: string, opts := Default_Multipart_Opts, allocator := context.temp_allocator) -> (fields: []Multipart_Field, err: Multipart_Error) {
 	boundary, ok := multipart_boundary(req.headers)
 	if !ok { return nil, Multipart_Parse_Error.Not_Multipart }
 
 	// On the heap, freed on return: the fields hold slices of the body and copies made with
-	// `allocator`, never of the parser. Content only comes from the parser's `carry` or its
-	// delimiter rollback buffer, which are copied below.
+	// `allocator`, never of the parser.
 	p, alloc_err := new(Multipart_Parser, allocator)
 	if alloc_err != nil { return nil, io.Error.Unknown }
 	multipart_parser_init(p, boundary, opts, allocator)
@@ -240,6 +242,16 @@ multipart_parse :: proc(req: ^Request, body: Body, opts := Default_Multipart_Opt
 	}
 }
 
+// Frees fields returned by `multipart_parse`, using the same allocator passed to it.
+multipart_fields_destroy :: proc(fields: []Multipart_Field, allocator := context.temp_allocator) {
+	for i in 0 ..< len(fields) {
+		f := &fields[i]
+		if f._data_owned { delete(f.data, allocator) }
+		multipart_part_free(&f.part, allocator)
+	}
+	delete(fields, allocator)
+}
+
 @(private="file")
 multipart_part_free :: proc(part: ^Multipart_Part, allocator: runtime.Allocator) {
 	if part.headers._kv != nil {
@@ -276,12 +288,12 @@ slice_within :: proc(inner, outer: []byte) -> bool {
 The boundary of a multipart/form-data Content-Type (RFC 2046 5.1.1): 1 to 70 characters, quoted or a
 token.
 */
-@(private)
-multipart_boundary :: proc(headers: Headers) -> (boundary: string, ok: bool) {
-	ct := headers_get_unsafe(headers, "content-type") or_return
+multipart_boundary :: proc(headers: http.Headers) -> (boundary: string, ok: bool) {
+	ct, has_ct := http.headers_get_lower(headers, "content-type")
+	if !has_ct { return }
 	semi := strings.index_byte(ct, ';')
-	(semi > 0) or_return
-	ascii_equal_fold(trim_ows(ct[:semi]), "multipart/form-data") or_return
+	if semi <= 0 { return }
+	if !http.ascii_equal_fold(http.trim_ows(ct[:semi]), "multipart/form-data") { return }
 
 	params := ct[semi + 1:]
 	for len(params) > 0 {
@@ -291,14 +303,14 @@ multipart_boundary :: proc(headers: Headers) -> (boundary: string, ok: bool) {
 		} else {
 			param, params = params, ""
 		}
-		param = trim_ows(param)
+		param = http.trim_ows(param)
 		eq := strings.index_byte(param, '=')
-		if eq <= 0 || !ascii_equal_fold(param[:eq], "boundary") { continue }
+		if eq <= 0 || !http.ascii_equal_fold(param[:eq], "boundary") { continue }
 		boundary = param[eq + 1:]
 		if len(boundary) >= 2 && boundary[0] == '"' && boundary[len(boundary) - 1] == '"' {
 			boundary = boundary[1:len(boundary) - 1]
 		}
-		(len(boundary) >= 1 && len(boundary) <= 70) or_return
+		if len(boundary) < 1 || len(boundary) > 70 { return }
 		for c in transmute([]byte)boundary {
 			switch c {
 			case '0' ..= '9', 'a' ..= 'z', 'A' ..= 'Z', '\'', '(', ')', '+', '_', ',', '-', '.', '/', ':', '=', '?', ' ':
@@ -306,21 +318,24 @@ multipart_boundary :: proc(headers: Headers) -> (boundary: string, ok: bool) {
 			}
 		}
 		// A trailing space isn't allowed (RFC 2046).
-		(boundary[len(boundary) - 1] != ' ') or_return
+		if boundary[len(boundary) - 1] == ' ' { return }
 		return boundary, true
 	}
 	return
 }
 
-// --- Streaming, on top of `body_stream` ---
+// --- Streaming, on top of `server.body_stream` ---
+
+@(private="file")
+MULTIPART_LOCAL_KEY :: "odin-http.multipart.stream"
 
 @(private)
 Multipart_Stream :: struct {
-	req:           ^Request,
+	req:           ^server.Request,
 	cb:            Multipart_Callback,
 	user_data:     rawptr,
 	p:             Multipart_Parser,
-	body_err:      Body_Error,
+	body_err:      server.Body_Error,
 	// `body_stream_next` was called, `multipart_on_piece` carries on with the piece.
 	waiting_input: bool,
 	// `multipart_drive` is on the stack.
@@ -331,7 +346,7 @@ Multipart_Stream :: struct {
 }
 
 @(private="file")
-multipart_on_piece :: proc(m: rawptr, data: []byte, done: bool, err: Body_Error) {
+multipart_on_piece :: proc(m: rawptr, data: []byte, done: bool, err: server.Body_Error) {
 	m := (^Multipart_Stream)(m)
 	m.waiting_input = false
 	if err != nil {
@@ -343,8 +358,8 @@ multipart_on_piece :: proc(m: rawptr, data: []byte, done: bool, err: Body_Error)
 }
 
 /*
-Hands events to the callback, in a loop (like `stream_drive`): a callback that asks for the next
-event right away doesn't nest a call per event. After `.Done` `m` may be freed already.
+Hands events to the callback, in a loop (like `server.stream_drive`): a callback that asks for the
+next event right away doesn't nest a call per event. After `.Done` `m` may be freed already.
 */
 @(private="file")
 multipart_drive :: proc(m: ^Multipart_Stream) {
@@ -366,7 +381,7 @@ multipart_drive :: proc(m: ^Multipart_Stream) {
 		if ev == .Need_Input {
 			m.waiting_input = true
 			// Delivers right away when it has data buffered, `multipart_on_piece` only stores it then.
-			body_stream_next(m.req)
+			server.body_stream_next(m.req)
 			continue
 		}
 
@@ -602,7 +617,7 @@ multipart_parser_step :: proc(p: ^Multipart_Parser) -> (ev: Multipart_Step, data
 			p.parts += 1
 			if p.parts > p.opts.max_parts { return fail(p, .Too_Many_Parts) }
 			p.part = {}
-			headers_init(&p.part.headers, p.allocator)
+			http.headers_init(&p.part.headers, p.allocator)
 			p.header_bytes, p.header_count = 0, 0
 			p.part_emitted = false
 			clear(&p.line)
@@ -632,7 +647,7 @@ multipart_parser_step :: proc(p: ^Multipart_Parser) -> (ev: Multipart_Step, data
 			}
 			p.header_count += 1
 			if p.header_count > p.opts.max_headers { return fail(p, .Headers_Too_Large) }
-			if _, ok := header_parse(&p.part.headers, string(line), p.allocator); !ok {
+			if _, ok := http.header_parse(&p.part.headers, string(line), p.allocator); !ok {
 				return fail(p, .Malformed)
 			}
 
@@ -762,31 +777,33 @@ multipart_decode_ext_value :: proc(s: string, allocator: runtime.Allocator) -> (
 	second := strings.index_byte(rest, '\'')
 	if second < 0 { return }
 	charset := s[:first]
-	if !ascii_equal_fold(charset, "utf-8") && !ascii_equal_fold(charset, "utf8") { return }
+	if !http.ascii_equal_fold(charset, "utf-8") && !http.ascii_equal_fold(charset, "utf8") { return }
 	encoded := rest[second + 1:]
-	return net.percent_decode(encoded, allocator)
+	return http.percent_decode(encoded, allocator)
 }
 
 // Fills in the name, filename and content type from the headers (RFC 7578 4.2, 4.4).
 @(private="file")
 multipart_part_finish :: proc(part: ^Multipart_Part, allocator: runtime.Allocator) -> bool {
 	part.headers.readonly = true
-	part.content_type = headers_get_unsafe(part.headers, "content-type") or_else "text/plain"
+	ct, has_ct := http.headers_get_lower(part.headers, "content-type")
+	part.content_type = ct if has_ct else "text/plain"
 
-	cd := headers_get_unsafe(part.headers, "content-disposition") or_return
+	cd, has_cd := http.headers_get_lower(part.headers, "content-disposition")
+	if !has_cd { return false }
 	semi := strings.index_byte(cd, ';')
-	(semi > 0 && ascii_equal_fold(trim_ows(cd[:semi]), "form-data")) or_return
+	if !(semi > 0 && http.ascii_equal_fold(http.trim_ows(cd[:semi]), "form-data")) { return false }
 
 	has_name: bool
 	has_ext_filename := false
 	rest := cd[semi + 1:]
 	for {
-		rest = trim_ows(rest)
+		rest = http.trim_ows(rest)
 		if len(rest) == 0 { break }
 		eq := strings.index_byte(rest, '=')
-		(eq > 0) or_return
-		key := trim_ows(rest[:eq])
-		rest = trim_ows(rest[eq + 1:])
+		if eq <= 0 { return false }
+		key := http.trim_ows(rest[:eq])
+		rest = http.trim_ows(rest[eq + 1:])
 
 		value: string
 		value_owned: bool
@@ -815,22 +832,25 @@ multipart_part_finish :: proc(part: ^Multipart_Part, allocator: runtime.Allocato
 		} else {
 			end := strings.index_byte(rest, ';')
 			if end < 0 { end = len(rest) }
-			value = trim_ows(rest[:end])
+			value = http.trim_ows(rest[:end])
 			rest = rest[end:]
 		}
-		rest = trim_ows(rest)
+		rest = http.trim_ows(rest)
 		if len(rest) > 0 {
-			(rest[0] == ';') or_return
+			if rest[0] != ';' {
+				if value_owned { delete(value, allocator) }
+				return false
+			}
 			rest = rest[1:]
 		}
 
 		switch {
-		case ascii_equal_fold(key, "name"):
+		case http.ascii_equal_fold(key, "name"):
 			if part._name_owned { delete(part.name, allocator) }
 			part.name = value
 			part._name_owned = value_owned
 			has_name = true
-		case ascii_equal_fold(key, "filename"):
+		case http.ascii_equal_fold(key, "filename"):
 			if !has_ext_filename {
 				if part._filename_owned { delete(part.filename, allocator) }
 				part.filename = value
@@ -838,7 +858,7 @@ multipart_part_finish :: proc(part: ^Multipart_Part, allocator: runtime.Allocato
 			} else if value_owned {
 				delete(value, allocator)
 			}
-		case ascii_equal_fold(key, "filename*"):
+		case http.ascii_equal_fold(key, "filename*"):
 			decoded, dok := multipart_decode_ext_value(value, allocator)
 			if !dok {
 				if value_owned { delete(value, allocator) }

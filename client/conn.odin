@@ -860,7 +860,7 @@ redirect_location :: proc(c: ^Conn) -> (loc: string, ok: bool) {
 		// Can't resend a non-rewindable streaming upload: return the 3xx to the caller.
 		return "", false
 	}
-	v, has := http.headers_get_unsafe(c.parser.headers, "location")
+	v, has := http.headers_get_lower(c.parser.headers, "location")
 	if !has || http.trim_ows(v) == "" { return "", false }
 	return v, true
 }
@@ -958,7 +958,7 @@ follow_redirect :: proc(c: ^Conn, loc: string) {
 	request_init(&tmp_req, next_method, c.allocator)
 	defer request_destroy(&tmp_req)
 	for pair in c.orig_headers {
-		http.headers_set_unsafe(&tmp_req.headers, pair[0], pair[1])
+		http.headers_set_lower(&tmp_req.headers, pair[0], pair[1])
 	}
 	for ck in c.orig_cookies {
 		append(&tmp_req.cookies, ck)
@@ -1020,7 +1020,7 @@ sent, or anything (plaintext or TLS records) arrived beyond the response.
 reusable :: proc(c: ^Conn) -> bool {
 	p := &c.parser
 	if c.key == "" || c.send_failed || p.http10 || p.close_delimited || len(c.buf) > 0 { return false }
-	if conn, has := http.headers_get_unsafe(p.headers, "connection"); has && http.header_list_has_token(conn, "close") { return false }
+	if conn, has := http.headers_get_lower(p.headers, "connection"); has && http.header_list_has_token(conn, "close") { return false }
 	if c.session != nil && http.tls_engine.buffered(c.session) { return false }
 	return true
 }
