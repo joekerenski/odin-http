@@ -58,8 +58,15 @@ response_hijack :: proc(r: ^Response, user_data: rawptr, cb: Hijack_Callback, on
 	conn := r._conn
 	req  := &conn.loop.req
 
-	if req._framing != .None && req._body_ok == nil {
-		log.info("refusing to hijack a connection with an unread request body")
+	if conn.state >= .Will_Close {
+		log.info("refusing to hijack a connection that is closing")
+		cb(user_data, {}, nil, false)
+		return
+	}
+
+	body_ok, has_body_ok := req._body_ok.?
+	if req._framing != .None && (!has_body_ok || !body_ok) {
+		log.info("refusing to hijack a connection with an unread or failed request body")
 		headers_set_close(&r.headers)
 		r.status = .Bad_Request
 		respond(r)
@@ -80,7 +87,7 @@ response_hijack :: proc(r: ^Response, user_data: rawptr, cb: Hijack_Callback, on
 			hs.cb(hs.user_data, {}, nil, false)
 			free(hs, c.server.conn_allocator)
 			c.hijack = nil
-			c.state = .Will_Close
+			if c.state < .Closing { c.state = .Will_Close }
 			connection_close(c)
 			return
 		}
@@ -88,7 +95,19 @@ response_hijack :: proc(r: ^Response, user_data: rawptr, cb: Hijack_Callback, on
 		// The request/response memory is not needed anymore.
 		free_all(virtual.arena_allocator(&c.temp_allocator))
 
-		buffered := c.scanner.buf[c.scanner.start:c.scanner.end]
+		buffered_raw := c.scanner.buf[c.scanner.start:c.scanner.end]
+		buffered: []byte
+		if len(buffered_raw) > 0 {
+			copied := make([]byte, len(buffered_raw), virtual.arena_allocator(&c.temp_allocator))
+			copy(copied, buffered_raw)
+			buffered = copied
+		}
+
+		// The scanner buffer isn't needed anymore and the callback may close the connection. Tear
+		// it down before handing over so anything that starts a lingering close allocates its own.
+		scanner_destroy(&c.scanner)
+		c.scanner = {}
+
 		h := Hijacked{socket = c.socket, client = c.loop.req.client, _conn = c}
 		if t := c.tls; t != nil {
 			// The TLS session goes to the new owner, the rest of our TLS state is freed.
@@ -98,10 +117,6 @@ response_hijack :: proc(r: ^Response, user_data: rawptr, cb: Hijack_Callback, on
 		}
 		c.loop = {}
 		hs.cb(hs.user_data, h, buffered, true)
-
-		// The scanner buffer isn't used anymore after the owner had the chance to copy what was buffered.
-		scanner_destroy(&c.scanner)
-		c.scanner = {}
 	})
 }
 

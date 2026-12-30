@@ -38,6 +38,10 @@ Conn :: struct {
 	tls_ca_file: string,
 	tls_ctx:     http.TLS_Context,
 	port:        int,
+	// Alternative resolved endpoint (the other address family), tried if dialing the first fails.
+	alt_endpoint: net.Endpoint,
+	// The deadline for establishing this connection (DNS + TCP), see `connect`.
+	connect_deadline: time.Time,
 	// The pool's key for the origin, "" without keep-alive.
 	key:         string,
 	// The connection came from the pool (and may turn out to be closed already).
@@ -46,6 +50,8 @@ Conn :: struct {
 	got_bytes:   bool,
 	// The request couldn't be (fully) written: the server may still have answered (e.g. 413).
 	send_failed: bool,
+	// A request body from `source` is still being sent.
+	uploading:   bool,
 
 	// TLS (`http.tls_engine`): ciphertext comes in through `cin`, goes out through `out`.
 	session:     http.TLS_Session,
@@ -208,21 +214,52 @@ snapshot_request :: proc(c: ^Conn, req: ^Request, ca_file: string) -> bool {
 	return true
 }
 
-// Resolves the host (blocking), sets up TLS and starts connecting.
+// Resolves the host (on the resolver pool), sets up TLS and starts connecting.
 connect :: proc(c: ^Conn) -> Error {
-	endpoint: net.Endpoint
+	c.alt_endpoint = {}
+	c.connect_deadline = time.time_add(nbio.now(), min(c.opts.connect_timeout, time_left(c)))
 	if c.tls_is_ip {
 		addr := net.parse_address(c.tls_host)
 		if addr == nil { return .Invalid_URL }
-		endpoint = {addr, c.port}
-	} else {
-		ep4, ep6, err := net.resolve(c.tls_host)
-		if err != nil { return .Resolve_Failed }
-		endpoint = ep4 if ep4 != {} else ep6
-		if endpoint == {} { return .Resolve_Failed }
-		endpoint.port = c.port
+		if err := prepare_tls(c); err != nil { return err }
+		dial_endpoint(c, {addr, c.port})
+		return .None
 	}
+	if err := prepare_tls(c); err != nil { return err }
 
+	if time.diff(nbio.now(), c.connect_deadline) <= 0 { return .Timeout }
+	timeout := max(time.diff(nbio.now(), c.connect_deadline), time.Millisecond)
+	if !dns_resolve(c.tls_host, nbio.current_thread_event_loop(), c, timeout, on_dns_resolved) {
+		return .Resolve_Failed
+	}
+	return .None
+}
+
+@(private="file")
+on_dns_resolved :: proc(user_data: rawptr, res: DNS_Result) {
+	c := (^Conn)(user_data)
+	if res.err != nil {
+		finish(c, res.err)
+		return
+	}
+	if expired(c) || time.diff(nbio.now(), c.connect_deadline) <= 0 {
+		finish(c, .Timeout)
+		return
+	}
+	ep4, ep6 := res.ep4, res.ep6
+	if ep4 != {} { ep4.port = c.port }
+	if ep6 != {} { ep6.port = c.port }
+	endpoint := ep4 if ep4 != {} else ep6
+	if endpoint == {} {
+		finish(c, .Resolve_Failed)
+		return
+	}
+	c.alt_endpoint = ep6 if ep4 != {} && ep6 != {} else {}
+	dial_endpoint(c, endpoint)
+}
+
+@(private="file")
+prepare_tls :: proc(c: ^Conn) -> Error {
 	if c.tls && c.tls_ctx == nil {
 		if http.tls_engine == nil {
 			log.errorf("client: https://: %s", http.TLS_ENGINE_HINT)
@@ -235,10 +272,18 @@ connect :: proc(c: ^Conn) -> Error {
 			return .TLS_Setup_Failed
 		}
 	}
-
-	pool_record_dial()
-	nbio.dial_poly(endpoint, c, on_dialed, timeout = min(c.opts.connect_timeout, time_left(c)))
 	return .None
+}
+
+@(private="file")
+dial_endpoint :: proc(c: ^Conn, endpoint: net.Endpoint) {
+	pool_record_dial()
+	left := min(c.opts.connect_timeout, time_left(c))
+	if time.diff(nbio.now(), c.connect_deadline) > 0 {
+		left = min(left, time.diff(nbio.now(), c.connect_deadline))
+	}
+	if left < time.Millisecond { left = time.Millisecond }
+	nbio.dial_poly(endpoint, c, on_dialed, timeout = left)
 }
 
 // Takes over an idle connection from the pool.
@@ -294,12 +339,26 @@ on_stream_head :: proc(p: ^Parser) -> bool {
 	c.deadline = time.time_add(nbio.now(), 365 * 24 * time.Hour)
 	if c.stream.on_head == nil { return true }
 	p.headers.readonly = true
+	if on_background_thread {
+		saved := context.temp_allocator
+		context.temp_allocator = background_user_temp
+		ok := c.stream.on_head(http.Status(p.status), p.headers, c.stream_user)
+		context.temp_allocator = saved
+		return ok
+	}
 	return c.stream.on_head(http.Status(p.status), p.headers, c.stream_user)
 }
 
 on_stream_body :: proc(p: ^Parser, data: []byte) -> bool {
 	c := (^Conn)(p.user_data)
 	if c.suppress_stream { return true }
+	if on_background_thread {
+		saved := context.temp_allocator
+		context.temp_allocator = background_user_temp
+		ok := c.stream.on_body(data, c.stream_user)
+		context.temp_allocator = saved
+		return ok
+	}
 	return c.stream.on_body(data, c.stream_user)
 }
 
@@ -309,10 +368,18 @@ expired :: proc(c: ^Conn) -> bool {
 
 on_dialed :: proc(op: ^nbio.Operation, c: ^Conn) {
 	if op.dial.err != nil {
+		if ep := c.alt_endpoint; ep != {} && op.dial.err != net.Dial_Error.Timeout && !expired(c) && time.diff(nbio.now(), c.connect_deadline) > 0 {
+			c.alt_endpoint = {}
+			log.debugf("client: connect failed: %v, trying other address family", op.dial.err)
+			dial_endpoint(c, ep)
+			return
+		}
+		c.alt_endpoint = {}
 		log.debugf("client: connect failed: %v", op.dial.err)
 		finish(c, .Timeout if op.dial.err == net.Dial_Error.Timeout || expired(c) else .Connect_Failed)
 		return
 	}
+	c.alt_endpoint = {}
 	c.socket = op.dial.socket
 
 	if !c.tls {
@@ -420,12 +487,13 @@ after_head :: proc(c: ^Conn) {
 		return
 	}
 	// From the start (a request sent again, or retried).
-	if c.source.rewind != nil && !c.source.rewind(c.source.user_data) {
+	if c.source.rewind != nil && !source_rewind(c) {
 		finish(c, .Body_Source_Failed)
 		return
 	}
 	// From here each write has `stall_timeout`, however long the whole body takes.
 	c.deadline = time.time_add(nbio.now(), 365 * 24 * time.Hour)
+	c.uploading = true
 	c.src_sent = 0
 	c.src_done = false
 	if c.src_buf == nil { c.src_buf = make([]byte, SOURCE_PART, c.allocator) }
@@ -444,7 +512,7 @@ send_part :: proc(c: ^Conn) {
 	TAIL :: 7 // "\r\n" + "0\r\n\r\n"
 	data := c.src_buf[HEAD:len(c.src_buf) - TAIL] if chunked else c.src_buf[:]
 
-	n, done, ok := c.source.read(data, c.source.user_data)
+	n, done, ok := source_read(c, data)
 	switch {
 	case !ok:
 		log.debug("client: the body source failed")
@@ -460,7 +528,7 @@ send_part :: proc(c: ^Conn) {
 		// All of `length` is there: make sure that's all, before the server has its complete body
 		// (and answers) and the client never asks again.
 		probe: [1]byte
-		extra, probe_done, probe_ok := c.source.read(probe[:], c.source.user_data)
+		extra, probe_done, probe_ok := source_read(c, probe[:])
 		if !probe_ok || extra < 0 || extra > 1 || (extra == 0 && !probe_done) {
 			finish(c, .Body_Source_Failed)
 			return
@@ -510,26 +578,51 @@ send_part :: proc(c: ^Conn) {
 	flush(c, part_sent)
 }
 
+@(private="file")
+source_read :: proc(c: ^Conn, buf: []byte) -> (n: int, done: bool, ok: bool) {
+	if on_background_thread {
+		saved := context.temp_allocator
+		context.temp_allocator = background_user_temp
+		n, done, ok = c.source.read(buf, c.source.user_data)
+		context.temp_allocator = saved
+		return
+	}
+	return c.source.read(buf, c.source.user_data)
+}
+
+@(private="file")
+source_rewind :: proc(c: ^Conn) -> bool {
+	if on_background_thread {
+		saved := context.temp_allocator
+		context.temp_allocator = background_user_temp
+		ok := c.source.rewind(c.source.user_data)
+		context.temp_allocator = saved
+		return ok
+	}
+	return c.source.rewind(c.source.user_data)
+}
+
 part_sent :: proc(c: ^Conn) {
 	if !c.src_done {
 		send_part(c)
 		return
 	}
 	// All sent: `timeout` counts for the response from now.
+	c.uploading = false
 	c.deadline = time.time_add(nbio.now(), c.opts.timeout)
 	read_response(c)
 }
 
 /*
-Whether the server sent something before the body is complete: then it's the response (rejecting
-the upload, e.g. 413) or the connection closing, and the client stops sending and reads it. Over
-TLS, what arrived may also be just a session ticket, then sending carries on.
+Whether the server sent something before the body is complete: an interim (1xx) response, the
+final response (rejecting the upload, e.g. 413), or the connection closing. The data is parsed;
+only a final response stops the upload, a 1xx response resumes sending. Over TLS, what arrived may
+also be just a session ticket, then sending carries on.
 */
 early_response :: proc(c: ^Conn) -> bool {
 	if !socket_readable(c.socket) { return false }
 	if c.session == nil {
-		log.debug("client: response before the body was sent, stopping")
-		c.send_failed = true
+		log.debug("client: data arrived before the body was sent, checking")
 		read_response(c)
 		return true
 	}
@@ -540,8 +633,7 @@ early_response :: proc(c: ^Conn) -> bool {
 			send_part(c)
 			return
 		}
-		log.debug("client: response before the body was sent, stopping")
-		c.send_failed = true
+		log.debug("client: data arrived before the body was sent, checking")
 		read_tls(c)
 	})
 	return true
@@ -567,6 +659,11 @@ on_send_error :: proc(c: ^Conn, err: net.Send_Error) {
 		return
 	}
 	c.send_failed = true
+	if c.uploading {
+		// The upload is over; the response phase gets the full `timeout` again.
+		c.uploading = false
+		c.deadline = time.time_add(nbio.now(), c.opts.timeout)
+	}
 	read_response(c)
 }
 
@@ -634,7 +731,7 @@ read_tls :: proc(c: ^Conn) {
 	}
 }
 
-// Parses what was received, then reads more or finishes.
+// Parses what was received, then reads more, resumes an upload after interim responses, or finishes.
 feed :: proc(c: ^Conn) {
 	consumed, err := parser_feed(&c.parser, c.buf[:])
 	remove_range(&c.buf, 0, consumed)
@@ -644,6 +741,20 @@ feed :: proc(c: ^Conn) {
 	}
 	if c.parser.state == .Done {
 		finish(c, .None)
+		return
+	}
+	if c.uploading {
+		if c.parser.status >= 200 {
+			// Final response while the body was still being sent (e.g. 413): stop uploading
+			// and restore the total `timeout` for reading the rest of the response.
+			c.uploading = false
+			c.send_failed = true
+			c.deadline = time.time_add(nbio.now(), c.opts.timeout)
+			read_response(c)
+			return
+		}
+		// Only interim (1xx) response data so far: keep sending the body.
+		send_part(c)
 		return
 	}
 	read_response(c)
@@ -660,7 +771,7 @@ on_recv_error :: proc(c: ^Conn, err: net.Recv_Error) {
 
 on_eof :: proc(c: ^Conn) {
 	err := parser_eof(&c.parser)
-	if err == .Connection_Closed && c.send_failed { err = .Network_Error }
+	if err == .Connection_Closed && (c.send_failed || c.uploading) { err = .Network_Error }
 	finish(c, err)
 }
 
@@ -714,8 +825,11 @@ finish_final :: proc(c: ^Conn, err: Error) {
 	}
 
 	if err != nil {
-		virtual.arena_destroy(c.res_arena)
-		free(c.res_arena, c.allocator)
+		if c.res_arena != nil {
+			virtual.arena_destroy(c.res_arena)
+			free(c.res_arena, c.allocator)
+			c.res_arena = nil
+		}
 		delete(c.parser.body)
 	}
 
@@ -733,8 +847,17 @@ redirect_location :: proc(c: ^Conn) -> (loc: string, ok: bool) {
 	case:
 		return "", false
 	}
-	if (status == 307 || status == 308) && c.source.read != nil && c.source.rewind == nil {
-		// Can't resend a non-rewindable streaming upload: return the 307/308 to the caller.
+	preserves_body := false
+	switch status {
+	case 301, 302:
+		preserves_body = c.method != .Post
+	case 307, 308:
+		preserves_body = true
+	case 303:
+		preserves_body = false
+	}
+	if preserves_body && c.source.read != nil && c.source.rewind == nil {
+		// Can't resend a non-rewindable streaming upload: return the 3xx to the caller.
 		return "", false
 	}
 	v, has := http.headers_get_unsafe(c.parser.headers, "location")
@@ -851,17 +974,19 @@ follow_redirect :: proc(c: ^Conn, loc: string) {
 	c.reused          = false
 	c.got_bytes       = false
 	c.send_failed     = false
+	c.uploading       = false
 	c.suppress_stream = false
 
 	req_bytes, ferr := format_request(&tmp_req, next_target, !c.opts.disable_keep_alive, c.allocator, c.auto_decompress)
 	if ferr != nil {
-		init_res_state(c, next_target)
 		finish_final(c, ferr)
 		return
 	}
 	c.request = req_bytes
 
 	if !init_res_state(c, next_target) {
+		delete(c.request, c.allocator)
+		c.request = nil
 		cb, user_data := c.cb, c.user_data
 		conn_free(c)
 		cb({}, .Network_Error, user_data)
@@ -929,6 +1054,7 @@ retry :: proc(c: ^Conn) {
 	clear(&c.buf)
 	c.reused = false
 	c.send_failed = false
+	c.uploading = false
 	if c.source.read != nil {
 		// The body was (being) sent, so `deadline` was set far ahead: start over (the body too,
 		// see `after_head`).

@@ -105,6 +105,7 @@ dial :: proc(url: string, opts: Dial_Opts, callbacks: Callbacks, allocator := co
 	c = new(Conn, allocator)
 	conn_init(c, .Client, opts.opts, callbacks, allocator)
 	if target.tls && !tls_init(c, ctx, target.host, target.is_ip) {
+		conn_free_subprotocols(c)
 		conn_destroy_compression(c)
 		free(c, allocator)
 		return nil, .TLS_Setup_Failed
@@ -323,7 +324,7 @@ check_handshake_response :: proc(c: ^Conn, head: string) -> (why: string) {
 		found := false
 		for p in c._opts.subprotocols {
 			if p == protocol {
-				c.subprotocol = p
+				c.subprotocol = strings.clone(protocol, c._allocator)
 				found = true
 				break
 			}
@@ -353,6 +354,7 @@ handshake_failed :: proc(c: ^Conn, reason: string) {
 	c._finalized = true
 	context.temp_allocator = c._temp
 	if c._cb.on_close != nil { c._cb.on_close(c, u16(Close_Code.Abnormal), reason) }
+	conn_free_subprotocols(c)
 	conn_destroy_compression(c)
 	client_release(c)
 	free(c, c._allocator)

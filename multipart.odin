@@ -6,6 +6,7 @@ import "core:bufio"
 import "core:bytes"
 import "core:io"
 import "core:mem/virtual"
+import "core:net"
 import "core:strings"
 
 /*
@@ -57,6 +58,10 @@ Multipart_Part :: struct {
 	filename:     string,
 	// The part's Content-Type, "text/plain" when it has none (RFC 7578 4.4).
 	content_type: string,
+
+	// Set when the parser allocated `name`/`filename` (quoted-pair unescaping or `filename*`).
+	_name_owned:     bool,
+	_filename_owned: bool,
 }
 
 Multipart_Opts :: struct {
@@ -168,6 +173,7 @@ Multipart_Field :: struct {
 	// The content. A slice of the body when it's in one piece, which it is unless the part is
 	// empty (then "").
 	data:       string,
+	_data_owned: bool,
 }
 
 /*
@@ -180,17 +186,30 @@ multipart_parse :: proc(req: ^Request, body: Body, opts := Default_Multipart_Opt
 	if !ok { return nil, Multipart_Parse_Error.Not_Multipart }
 
 	// On the heap, freed on return: the fields hold slices of the body and copies made with
-	// `allocator`, never of the parser. Content only comes from the parser's `carry` when an input
-	// ran out mid-delimiter, which ends a parse of one final input. The compiler can't see that
-	// through `multipart_parser_step` and warns about returning stack memory for a local parser.
+	// `allocator`, never of the parser. Content only comes from the parser's `carry` or its
+	// delimiter rollback buffer, which are copied below.
 	p, alloc_err := new(Multipart_Parser, allocator)
 	if alloc_err != nil { return nil, io.Error.Unknown }
-	defer free(p, allocator)
 	multipart_parser_init(p, boundary, opts, allocator)
 	multipart_parser_input(p, transmute([]byte)body, true)
 
 	list := make([dynamic]Multipart_Field, allocator)
-	defer if err != nil { delete(list) }
+	success := false
+	defer {
+		if !success {
+			for i in 0 ..< len(list) {
+				f := &list[i]
+				if f._data_owned { delete(f.data, allocator) }
+				multipart_part_free(&f.part, allocator)
+			}
+			delete(list)
+			if !p.part_emitted {
+				multipart_part_free(&p.part, allocator)
+			}
+		}
+		multipart_parser_destroy(p)
+		free(p, allocator)
+	}
 	for {
 		ev, data, perr := multipart_parser_step(p)
 		switch ev {
@@ -198,19 +217,59 @@ multipart_parse :: proc(req: ^Request, body: Body, opts := Default_Multipart_Opt
 		case .Part:
 			append(&list, Multipart_Field{part = p.part})
 		case .Data:
-			// One piece, a slice of the body: the whole body is one input, nothing is carried over.
 			f := &list[len(list) - 1]
 			if f.data == "" {
-				f.data = string(data)
+				if slice_within(data, transmute([]byte)body) {
+					f.data = string(data)
+				} else {
+					f.data = strings.clone(string(data), allocator)
+					f._data_owned = true
+				}
 			} else {
-				f.data = strings.concatenate({f.data, string(data)}, allocator)
+				combined := strings.concatenate({f.data, string(data)}, allocator)
+				if f._data_owned { delete(f.data, allocator) }
+				f.data = combined
+				f._data_owned = true
 			}
 		case .Part_End:
 		case .Done:
 			if perr != nil { return nil, perr }
+			success = true
 			return list[:], nil
 		}
 	}
+}
+
+@(private="file")
+multipart_part_free :: proc(part: ^Multipart_Part, allocator: runtime.Allocator) {
+	if part.headers._kv != nil {
+		for k, v in part.headers._kv {
+			delete(k, allocator)
+			delete(v, allocator)
+		}
+		delete(part.headers._kv)
+	}
+	if part._name_owned { delete(part.name, allocator) }
+	if part._filename_owned { delete(part.filename, allocator) }
+	part^ = {}
+}
+
+@(private="file")
+multipart_parser_destroy :: proc(p: ^Multipart_Parser) {
+	if p.delim != "" {
+		delete(p.delim, p.allocator)
+		p.delim = ""
+	}
+	delete(p.line)
+}
+
+@(private="file")
+slice_within :: proc(inner, outer: []byte) -> bool {
+	if len(inner) == 0 { return true }
+	if len(outer) == 0 { return false }
+	i := uintptr(raw_data(inner))
+	o := uintptr(raw_data(outer))
+	return i >= o && i + uintptr(len(inner)) <= o + uintptr(len(outer))
 }
 
 /*
@@ -340,6 +399,10 @@ Multipart_State :: enum u8 {
 	Preamble,
 	// After a delimiter: "--" (the end) or CRLF (a part follows).
 	Delimiter_Tail,
+	// A valid delimiter was recognized; deliver the previous part's end first.
+	Part_End_Emit,
+	// Finish the delimiter: reset for the next part, or enter the epilogue.
+	Delimiter_Ready,
 	Headers,
 	Data,
 	// After the closing delimiter, discarded.
@@ -365,13 +428,19 @@ Multipart_Parser :: struct {
 	c0, c1:       int,
 	// The carry and the start of the input, to look for a delimiter across them.
 	scratch:      [160]byte,
-	// The content before a delimiter was delivered, the part's end is next.
-	pending_end:  bool,
 
 	// After a delimiter: a dash seen (of the closing "--"), CR seen, whitespace skipped.
 	tail_dash:    bool,
 	tail_cr:      bool,
 	tail_ws:      int,
+	// The delimiter found in data (not preamble), whether it is the closing one, and the bytes
+	// read since (delimiter + tail) to roll back if it wasn't a delimiter after all.
+	delimiter_in_data: bool,
+	delimiter_close:   bool,
+	rollback:          [512]byte,
+	rollback_len:      int,
+	// Whether `part` has been delivered with a `.Part` event (and is in the parse result list).
+	part_emitted:      bool,
 
 	// The current header line, and what the part's header section used so far.
 	line:         [dynamic]byte,
@@ -427,56 +496,117 @@ multipart_parser_step :: proc(p: ^Multipart_Parser) -> (ev: Multipart_Step, data
 			return .Done, nil, nil
 
 		case .Preamble, .Data:
-			if p.pending_end {
-				p.pending_end = false
-				p.state = .Delimiter_Tail
-				return .Part_End, nil, nil
-			}
 			content, found, need := multipart_scan(p)
 			if p.state == .Data && len(content) > 0 {
-				p.pending_end = found
 				return .Data, content, nil
 			}
 			if found {
-				if p.state == .Data {
-					p.state = .Delimiter_Tail
-					return .Part_End, nil, nil
-				}
-				p.state = .Delimiter_Tail
-			} else if need {
+				p.delimiter_in_data = p.state == .Data
+				p.delimiter_close   = false
+				p.tail_dash         = false
+				p.tail_cr           = false
+				p.tail_ws           = 0
+				p.rollback_len      = copy(p.rollback[:], transmute([]byte)p.delim)
+				p.state             = .Delimiter_Tail
+				continue
+			}
+			if need {
 				return out_of_input(p)
 			}
 
 		case .Delimiter_Tail:
 			if len(p.input) == 0 { return out_of_input(p) }
 			b := p.input[0]
-			p.input = p.input[1:]
-			switch {
-			case p.tail_dash:
-				if b != '-' { return fail(p, .Malformed) }
-				p.tail_dash = false
-				p.state = .Epilogue
-			case p.tail_cr:
-				if b != '\n' { return fail(p, .Malformed) }
-				p.tail_cr = false
-				p.tail_ws = 0
-				p.parts  += 1
-				if p.parts > p.opts.max_parts { return fail(p, .Too_Many_Parts) }
-				p.part = {}
-				headers_init(&p.part.headers, p.allocator)
-				p.header_bytes, p.header_count = 0, 0
-				clear(&p.line)
-				p.state = .Headers
-			case b == '-' && p.tail_ws == 0:
-				p.tail_dash = true
-			case b == '\r':
-				p.tail_cr = true
-			case (b == ' ' || b == '\t') && p.tail_ws < 256:
-				// Transport padding (RFC 2046 5.1.1).
-				p.tail_ws += 1
-			case:
-				return fail(p, .Malformed)
+
+			invalid := false
+			prefix := false
+			completed := false
+			if p.tail_dash {
+				if b == '-' {
+					p.tail_dash       = false
+					p.delimiter_close = true
+					completed = true
+				} else {
+					invalid = true
+				}
+			} else if p.tail_cr {
+				if b == '\n' {
+					p.tail_cr         = false
+					p.delimiter_close = false
+					completed = true
+				} else {
+					invalid = true
+				}
+			} else {
+				switch {
+				case b == '-' && p.tail_ws == 0:
+					p.tail_dash = true
+					prefix = true
+				case b == '\r':
+					p.tail_cr = true
+					prefix = true
+				case (b == ' ' || b == '\t') && p.tail_ws < 256:
+					// Transport padding (RFC 2046 5.1.1).
+					p.tail_ws += 1
+					prefix = true
+				case b == '\n':
+					// A bare LF can't end a delimiter line.
+					return fail(p, .Malformed)
+				case:
+					invalid = true
+				}
 			}
+
+			if completed {
+				p.input = p.input[1:]
+				p.state = .Part_End_Emit if p.delimiter_in_data else .Delimiter_Ready
+				continue
+			}
+
+			if prefix {
+				p.input = p.input[1:]
+				if p.rollback_len >= len(p.rollback) { return fail(p, .Malformed) }
+				p.rollback[p.rollback_len] = b
+				p.rollback_len += 1
+				continue
+			}
+
+			if invalid {
+				// `p.rollback` has `\r\n--boundary` plus what followed it. Unless that followed a
+				// valid delimiter suffix, all of it is regular part content, not a malformed
+				// delimiter. A CR could still be the start of the next delimiter, so leave it in
+				// the input.
+				if b != '\r' {
+					p.input = p.input[1:]
+					if p.rollback_len >= len(p.rollback) { return fail(p, .Malformed) }
+					p.rollback[p.rollback_len] = b
+					p.rollback_len += 1
+				}
+				if p.delimiter_in_data {
+					p.state = .Data
+					return .Data, p.rollback[:p.rollback_len], nil
+				}
+				p.state = .Preamble
+				continue
+			}
+
+		case .Part_End_Emit:
+			p.state = .Delimiter_Ready
+			return .Part_End, nil, nil
+
+		case .Delimiter_Ready:
+			if p.delimiter_close {
+				p.state = .Epilogue
+				continue
+			}
+			p.parts += 1
+			if p.parts > p.opts.max_parts { return fail(p, .Too_Many_Parts) }
+			p.part = {}
+			headers_init(&p.part.headers, p.allocator)
+			p.header_bytes, p.header_count = 0, 0
+			p.part_emitted = false
+			clear(&p.line)
+			p.state = .Headers
 
 		case .Headers:
 			if len(p.input) == 0 { return out_of_input(p) }
@@ -495,7 +625,8 @@ multipart_parser_step :: proc(p: ^Multipart_Parser) -> (ev: Multipart_Step, data
 
 			if len(line) == 0 {
 				// The end of the part's headers.
-				if !multipart_part_finish(&p.part) { return fail(p, .Malformed) }
+				if !multipart_part_finish(&p.part, p.allocator) { return fail(p, .Malformed) }
+				p.part_emitted = true
 				p.state = .Data
 				return .Part, nil, nil
 			}
@@ -597,9 +728,48 @@ multipart_scan :: proc(p: ^Multipart_Parser) -> (content: []byte, found: bool, n
 	return
 }
 
+@(private="file")
+multipart_unescape_quoted :: proc(raw: string, allocator: runtime.Allocator) -> (value: string, owned: bool, ok: bool) {
+	needs_unescape := false
+	for i := 0; i < len(raw); i += 1 {
+		if raw[i] == '\\' && i + 1 < len(raw) && (raw[i + 1] == '"' || raw[i + 1] == '\\') {
+			needs_unescape = true
+			break
+		}
+	}
+	if !needs_unescape { return raw, false, true }
+
+	b, err := strings.builder_make_len_cap(0, len(raw), allocator)
+	if err != nil { return "", false, false }
+	for i := 0; i < len(raw); {
+		if raw[i] == '\\' && i + 1 < len(raw) && (raw[i + 1] == '"' || raw[i + 1] == '\\') {
+			strings.write_byte(&b, raw[i + 1])
+			i += 2
+		} else {
+			strings.write_byte(&b, raw[i])
+			i += 1
+		}
+	}
+	return strings.to_string(b), true, true
+}
+
+// RFC 5987/8187 ext-value: charset "'" [ language ] "'" value-chars.
+@(private="file")
+multipart_decode_ext_value :: proc(s: string, allocator: runtime.Allocator) -> (value: string, ok: bool) {
+	first := strings.index_byte(s, '\'')
+	if first < 0 { return }
+	rest := s[first + 1:]
+	second := strings.index_byte(rest, '\'')
+	if second < 0 { return }
+	charset := s[:first]
+	if !ascii_equal_fold(charset, "utf-8") && !ascii_equal_fold(charset, "utf8") { return }
+	encoded := rest[second + 1:]
+	return net.percent_decode(encoded, allocator)
+}
+
 // Fills in the name, filename and content type from the headers (RFC 7578 4.2, 4.4).
 @(private="file")
-multipart_part_finish :: proc(part: ^Multipart_Part) -> bool {
+multipart_part_finish :: proc(part: ^Multipart_Part, allocator: runtime.Allocator) -> bool {
 	part.headers.readonly = true
 	part.content_type = headers_get_unsafe(part.headers, "content-type") or_else "text/plain"
 
@@ -608,6 +778,7 @@ multipart_part_finish :: proc(part: ^Multipart_Part) -> bool {
 	(semi > 0 && ascii_equal_fold(trim_ows(cd[:semi]), "form-data")) or_return
 
 	has_name: bool
+	has_ext_filename := false
 	rest := cd[semi + 1:]
 	for {
 		rest = trim_ows(rest)
@@ -618,13 +789,29 @@ multipart_part_finish :: proc(part: ^Multipart_Part) -> bool {
 		rest = trim_ows(rest[eq + 1:])
 
 		value: string
+		value_owned: bool
 		if len(rest) > 0 && rest[0] == '"' {
-			// Quoted. Browsers percent-encode '"' (and CR, LF) in names and filenames, and don't
-			// escape backslashes, so there are no escapes to undo: up to the next quote.
-			end := strings.index_byte(rest[1:], '"')
-			(end >= 0) or_return
-			value = rest[1:end + 1]
-			rest = rest[end + 2:]
+			i := 1
+			closed := false
+			for i < len(rest) {
+				c := rest[i]
+				if c == '\\' && i + 1 < len(rest) {
+					i += 2
+					continue
+				}
+				if c == '"' {
+					closed = true
+					break
+				}
+				i += 1
+			}
+			if !closed { return false }
+			raw := rest[1:i]
+			unescaped, owned, uok := multipart_unescape_quoted(raw, allocator)
+			if !uok { return false }
+			value = unescaped
+			value_owned = owned
+			rest = rest[i + 1:]
 		} else {
 			end := strings.index_byte(rest, ';')
 			if end < 0 { end = len(rest) }
@@ -639,10 +826,31 @@ multipart_part_finish :: proc(part: ^Multipart_Part) -> bool {
 
 		switch {
 		case ascii_equal_fold(key, "name"):
+			if part._name_owned { delete(part.name, allocator) }
 			part.name = value
+			part._name_owned = value_owned
 			has_name = true
 		case ascii_equal_fold(key, "filename"):
-			part.filename = value
+			if !has_ext_filename {
+				if part._filename_owned { delete(part.filename, allocator) }
+				part.filename = value
+				part._filename_owned = value_owned
+			} else if value_owned {
+				delete(value, allocator)
+			}
+		case ascii_equal_fold(key, "filename*"):
+			decoded, dok := multipart_decode_ext_value(value, allocator)
+			if !dok {
+				if value_owned { delete(value, allocator) }
+				return false
+			}
+			if part._filename_owned { delete(part.filename, allocator) }
+			part.filename = decoded
+			part._filename_owned = true
+			has_ext_filename = true
+			if value_owned { delete(value, allocator) }
+		case:
+			if value_owned { delete(value, allocator) }
 		}
 	}
 	return has_name

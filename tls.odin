@@ -43,14 +43,21 @@ Listen_Error :: union #shared_nil {
 }
 
 @(private)
+File_Sig :: struct {
+	inode: u128,
+	size:  i64,
+	mtime: time.Time,
+}
+
+@(private)
 Server_TLS :: struct {
 	enabled:    bool,
 	mu:         sync.Mutex,
 	// New connections are created from this; existing ones keep a reference to the context they
 	// started with, so a reload doesn't affect them.
 	ctx:        TLS_Context,
-	cert_mtime: time.Time,
-	key_mtime:  time.Time,
+	cert_sig:   File_Sig,
+	key_sig:    File_Sig,
 	// The Strict-Transport-Security value, "" for none.
 	hsts:       string,
 }
@@ -79,6 +86,7 @@ TLS_Conn :: struct {
 	// The connection's pending write: done once the ciphertext up to `send_mark` is written.
 	send_done:      proc(c: ^Connection, ok: bool),
 	send_mark:      int,
+	sending_pos:    int,
 	queued:         int,
 	written:        int,
 }
@@ -109,8 +117,8 @@ server_tls_init :: proc(s: ^Server, opts: TLS_Opts) -> TLS_Error {
 	}
 	s.tls.enabled = true
 	s.tls.ctx = ctx
-	s.tls.cert_mtime = file_mtime(opts.cert_file)
-	s.tls.key_mtime = file_mtime(opts.key_file)
+	s.tls.cert_sig = file_sig(opts.cert_file)
+	s.tls.key_sig = file_sig(opts.key_file)
 	if opts.hsts_max_age > 0 {
 		buf: [32]byte
 		secs := strconv.write_int(buf[:], i64(opts.hsts_max_age / time.Second), 10)
@@ -128,19 +136,21 @@ server_tls_destroy :: proc(s: ^Server) {
 }
 
 @(private)
-file_mtime :: proc(path: string) -> time.Time {
+file_sig :: proc(path: string) -> File_Sig {
 	fi, err := os.stat(path, context.temp_allocator)
 	if err != nil { return {} }
-	return fi.modification_time
+	defer os.file_info_delete(fi, context.temp_allocator)
+	return {inode = fi.inode, size = fi.size, mtime = fi.modification_time}
 }
 
 // Checks the certificate files and loads them again when they changed. Runs on the first server
-// thread every `reload_interval`.
+// thread every `reload_interval`. Inode, size and mtime are compared so same-second atomic
+// replacements (the way certbot/lego rotate files) are noticed too.
 @(private)
 server_tls_reload :: proc(s: ^Server) {
 	opts := s.opts.tls.(TLS_Opts)
-	cert, key := file_mtime(opts.cert_file), file_mtime(opts.key_file)
-	if cert == s.tls.cert_mtime && key == s.tls.key_mtime { return }
+	cert, key := file_sig(opts.cert_file), file_sig(opts.key_file)
+	if cert == s.tls.cert_sig && key == s.tls.key_sig { return }
 	// Changed (or a file is missing, mid-rename): keep the old certificate until a load works.
 	ctx, why := tls_engine.server_context(opts.cert_file, opts.key_file)
 	if ctx == nil {
@@ -151,7 +161,7 @@ server_tls_reload :: proc(s: ^Server) {
 	{
 		sync.guard(&s.tls.mu)
 		old, s.tls.ctx = s.tls.ctx, ctx
-		s.tls.cert_mtime, s.tls.key_mtime = cert, key
+		s.tls.cert_sig, s.tls.key_sig = cert, key
 	}
 	// Connections still using the old context hold their own reference.
 	tls_engine.context_free(old)
@@ -296,15 +306,10 @@ tls_on_cipher_recv :: proc(op: ^nbio.Operation, c: ^Connection) {
 	t := c.tls
 	t.reading = false
 	if op.recv.err != nil || op.recv.received == 0 {
-		status := Recv_Status.Closed
-		if op.recv.err != nil {
-			#partial switch op.recv.err.(net.TCP_Recv_Error) {
-			case .Connection_Closed, .Invalid_Argument:
-			case: status = .Failed
-			}
-		}
+		// A raw TCP EOF/error without a TLS close_notify is a truncated connection, not a clean
+		// close of the TLS stream.
 		t.failed = true
-		if t.recv_done != nil { tls_deliver(c, 0, status) }
+		if t.recv_done != nil { tls_deliver(c, 0, .Failed) }
 		return
 	}
 	tls_engine.feed(t.session, t.cin[:op.recv.received])
@@ -333,13 +338,36 @@ tls_send :: proc(c: ^Connection, buf: []byte, done: proc(c: ^Connection, ok: boo
 	tls_flush(c)
 }
 
-// Writes the queued ciphertext, one send at a time, in order.
+@(private)
+TLS_BUF_SHRINK :: 64 * 1024
+
+@(private)
+tls_shrink_buf :: proc(buf: ^[dynamic]byte) {
+	if len(buf^) != 0 || cap(buf^) <= TLS_BUF_SHRINK { return }
+	allocator := buf.allocator
+	delete(buf^)
+	buf^ = {}
+	buf.allocator = allocator
+}
+
+@(private)
+tls_send_chunk :: proc(c: ^Connection) {
+	t := c.tls
+	wt := c.server.opts.write_timeout
+	c.write_deadline = time.time_add(nbio.now(), wt) if wt > 0 else {}
+	nbio.send_poly(c.socket, {t.sending[t.sending_pos:]}, c, tls_on_cipher_sent, all = false)
+}
+
+// Writes the queued ciphertext, one partial-progress send at a time, in order. The write deadline
+// restarts for every chunk that the peer accepts, so a large transfer that keeps moving doesn't
+// time out as a whole.
 @(private)
 tls_flush :: proc(c: ^Connection) {
 	t := c.tls
 	t.queued += tls_engine.drain(t.session, &t.out)
 	if t.writing || t.failed { return }
 	if len(t.out) == 0 {
+		tls_shrink_buf(&t.sending)
 		if t.shutdown_after {
 			t.shutdown_after = false
 			net.shutdown(c.socket, .Send)
@@ -348,10 +376,10 @@ tls_flush :: proc(c: ^Connection) {
 	}
 
 	t.sending, t.out = t.out, t.sending
+	t.sending_pos = 0
+	tls_shrink_buf(&t.out)
 	t.writing = true
-	wt := c.server.opts.write_timeout
-	c.write_deadline = time.time_add(nbio.now(), wt) if wt > 0 else {}
-	nbio.send_poly(c.socket, {t.sending[:]}, c, tls_on_cipher_sent, all = true)
+	tls_send_chunk(c)
 }
 
 @(private)
@@ -368,6 +396,8 @@ tls_on_cipher_sent :: proc(op: ^nbio.Operation, c: ^Connection) {
 		}
 		t.failed = true
 		clear(&t.sending)
+		t.sending_pos = 0
+		tls_shrink_buf(&t.sending)
 		if done := t.send_done; done != nil {
 			t.send_done = nil
 			done(c, false)
@@ -375,8 +405,32 @@ tls_on_cipher_sent :: proc(op: ^nbio.Operation, c: ^Connection) {
 		return
 	}
 
+	remaining := len(t.sending) - t.sending_pos
+	sent := min(op.send.sent, remaining)
+	if sent <= 0 {
+		log.debugf("send made no progress on connection %i", c.socket)
+		t.failed = true
+		clear(&t.sending)
+		t.sending_pos = 0
+		tls_shrink_buf(&t.sending)
+		if done := t.send_done; done != nil {
+			t.send_done = nil
+			done(c, false)
+		}
+		return
+	}
+	t.sending_pos += sent
+	if t.sending_pos < len(t.sending) {
+		// Progress was made: send the rest with a fresh deadline.
+		t.writing = true
+		tls_send_chunk(c)
+		return
+	}
+
 	t.written += len(t.sending)
 	clear(&t.sending)
+	t.sending_pos = 0
+	tls_shrink_buf(&t.sending)
 	if done := t.send_done; done != nil && t.written >= t.send_mark {
 		t.send_done = nil
 		done(c, true)

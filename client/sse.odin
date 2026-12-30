@@ -33,6 +33,9 @@ SSE :: struct {
 	retry_ms:  int,
 	// A line longer than this (bytes) stops the parse, with `too_long` set. Defaults to 4 MiB.
 	max_line:  int,
+	// Total `data:` bytes accumulated for one event before its terminating blank line. A stream
+	// exceeding it stops the parse, with `too_long` set. Defaults to 4 MiB.
+	max_event_size: int,
 	too_long:  bool,
 
 	line:      [dynamic]byte,
@@ -51,7 +54,12 @@ SSE_Event :: struct {
 }
 
 sse_init :: proc(s: ^SSE, on_event: proc(ev: SSE_Event, user_data: rawptr) -> bool, user_data: rawptr = nil, allocator := context.allocator) {
-	s^ = {on_event = on_event, user_data = user_data, max_line = 4 * mem.Megabyte}
+	s^ = {
+		on_event = on_event,
+		user_data = user_data,
+		max_line = 4 * mem.Megabyte,
+		max_event_size = 4 * mem.Megabyte,
+	}
 	s.line.allocator = allocator
 	s.data.allocator = allocator
 	s.type.allocator = allocator
@@ -125,6 +133,11 @@ sse_line :: proc(s: ^SSE) -> bool {
 		clear(&s.type)
 		append(&s.type, value)
 	case "data":
+		limit := s.max_event_size if s.max_event_size > 0 else s.max_line
+		if len(s.data) + len(value) + 1 > limit {
+			s.too_long = true
+			return false
+		}
 		append(&s.data, value)
 		append(&s.data, '\n')
 	case "id":
@@ -136,7 +149,9 @@ sse_line :: proc(s: ^SSE) -> bool {
 		n := 0
 		for c in transmute([]byte)value {
 			if c < '0' || c > '9' { return true }
-			n = n * 10 + int(c - '0')
+			d := int(c - '0')
+			if n > (max(int) - d) / 10 { return true }
+			n = n * 10 + d
 		}
 		if len(value) > 0 { s.retry_ms = n }
 	}

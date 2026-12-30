@@ -97,8 +97,14 @@ request_prepare :: proc(req: ^Request, opts: Server_Opts) -> (reject: Status, ok
 		if !ascii_equal_fold(expect, "100-continue") { return .Expectation_Failed, false }
 
 		// A 1.0 client can't understand a 100 response, and without a body there's nothing to wait for.
-		if rline.version == {1, 1} && req._framing != .None && opts.auto_expect_continue {
-			req._expect_continue = true
+		if rline.version == {1, 1} && req._framing != .None {
+			if opts.auto_expect_continue {
+				req._expect_continue = true
+			} else {
+				// We won't send the interim response the client is waiting for, so reject the
+				// expectation instead of making it wait for a timeout (RFC 9110 10.1.1).
+				return .Expectation_Failed, false
+			}
 		}
 	}
 

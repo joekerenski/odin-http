@@ -7,15 +7,24 @@ Mime_Type :: enum {
 	Octet_Stream,
 
 	Avif,
+	Bmp,
+	Brotli,
 	Css,
 	Csv,
+	Eot,
+	Flac,
 	Gif,
+	Gzip,
+	Heic,
 	Html,
 	Ico,
 	Jpeg,
 	Js,
 	Json,
+	Json_Ld,
+	M4a,
 	Markdown,
+	Mov,
 	Mp3,
 	Mp4,
 	Ogg,
@@ -23,10 +32,12 @@ Mime_Type :: enum {
 	Pdf,
 	Png,
 	Svg,
+	Tiff,
 	Ttf,
 	Url_Encoded,
 	Wasm,
 	Wav,
+	Webmanifest,
 	Webm,
 	Webp,
 	Woff,
@@ -38,7 +49,7 @@ Mime_Type :: enum {
 // Determines the type from the file extension (case-insensitive). Unknown extensions are
 // `.Octet_Stream`, so browsers download instead of guessing (and possibly rendering) them.
 mime_from_extension :: proc(s: string) -> Mime_Type {
-	ext_buf: [8]byte
+	ext_buf: [16]byte
 	ext := filepath.ext(s)
 	if len(ext) > len(ext_buf) { return .Octet_Stream }
 	for i in 0 ..< len(ext) {
@@ -49,34 +60,45 @@ mime_from_extension :: proc(s: string) -> Mime_Type {
 
 	//odinfmt:disable
 	switch ext {
-	case ".html", ".htm": return .Html
-	case ".js", ".mjs":   return .Js
-	case ".css":          return .Css
-	case ".csv":          return .Csv
-	case ".xml":          return .Xml
-	case ".zip":          return .Zip
-	case ".json", ".map": return .Json
-	case ".ico":          return .Ico
-	case ".gif":          return .Gif
-	case ".jpeg", ".jpg": return .Jpeg
-	case ".png":          return .Png
-	case ".svg":          return .Svg
-	case ".wasm":         return .Wasm
-	case ".txt", ".text": return .Plain
-	case ".md":           return .Markdown
-	case ".avif":         return .Avif
-	case ".webp":         return .Webp
-	case ".pdf":          return .Pdf
-	case ".mp3":          return .Mp3
-	case ".mp4":          return .Mp4
-	case ".webm":         return .Webm
-	case ".ogg", ".oga":  return .Ogg
-	case ".wav":          return .Wav
-	case ".woff":         return .Woff
-	case ".woff2":        return .Woff2
-	case ".ttf":          return .Ttf
-	case ".otf":          return .Otf
-	case:                 return .Octet_Stream
+	case ".html", ".htm":              return .Html
+	case ".js", ".mjs", ".cjs":        return .Js
+	case ".css":                       return .Css
+	case ".csv":                       return .Csv
+	case ".xml":                       return .Xml
+	case ".zip":                       return .Zip
+	case ".json", ".map":              return .Json
+	case ".jsonld":                    return .Json_Ld
+	case ".webmanifest":               return .Webmanifest
+	case ".ico":                       return .Ico
+	case ".gif":                       return .Gif
+	case ".bmp":                       return .Bmp
+	case ".jpeg", ".jpg":              return .Jpeg
+	case ".tif", ".tiff":              return .Tiff
+	case ".heic":                      return .Heic
+	case ".png":                       return .Png
+	case ".svg":                       return .Svg
+	case ".wasm":                      return .Wasm
+	case ".txt", ".text":              return .Plain
+	case ".md":                        return .Markdown
+	case ".avif":                      return .Avif
+	case ".webp":                      return .Webp
+	case ".pdf":                       return .Pdf
+	case ".mp3":                       return .Mp3
+	case ".mp4":                       return .Mp4
+	case ".m4a":                       return .M4a
+	case ".mov":                       return .Mov
+	case ".webm":                      return .Webm
+	case ".ogg", ".oga":               return .Ogg
+	case ".flac":                      return .Flac
+	case ".wav":                       return .Wav
+	case ".woff":                      return .Woff
+	case ".woff2":                     return .Woff2
+	case ".ttf":                       return .Ttf
+	case ".otf":                       return .Otf
+	case ".eot":                       return .Eot
+	case ".gz":                        return .Gzip
+	case ".br":                        return .Brotli
+	case:                               return .Octet_Stream
 	}
 	//odinfmt:enable
 }
@@ -87,15 +109,24 @@ _mime_to_content_type := [Mime_Type]string{
 	.Octet_Stream = "application/octet-stream",
 
 	.Avif         = "image/avif",
+	.Bmp          = "image/bmp",
+	.Brotli       = "application/x-brotli",
 	.Css          = "text/css; charset=utf-8",
 	.Csv          = "text/csv; charset=utf-8",
+	.Eot          = "application/vnd.ms-fontobject",
+	.Flac         = "audio/flac",
 	.Gif          = "image/gif",
+	.Gzip         = "application/gzip",
+	.Heic         = "image/heic",
 	.Html         = "text/html; charset=utf-8",
 	.Ico          = "image/vnd.microsoft.icon",
 	.Jpeg         = "image/jpeg",
 	.Js           = "text/javascript; charset=utf-8",
 	.Json         = "application/json",
+	.Json_Ld      = "application/ld+json",
+	.M4a          = "audio/mp4",
 	.Markdown     = "text/markdown; charset=utf-8",
+	.Mov          = "video/quicktime",
 	.Mp3          = "audio/mpeg",
 	.Mp4          = "video/mp4",
 	.Ogg          = "audio/ogg",
@@ -103,10 +134,12 @@ _mime_to_content_type := [Mime_Type]string{
 	.Pdf          = "application/pdf",
 	.Png          = "image/png",
 	.Svg          = "image/svg+xml",
+	.Tiff         = "image/tiff",
 	.Ttf          = "font/ttf",
 	.Url_Encoded  = "application/x-www-form-urlencoded",
 	.Wasm         = "application/wasm",
 	.Wav          = "audio/wav",
+	.Webmanifest  = "application/manifest+json",
 	.Webm         = "video/webm",
 	.Webp         = "image/webp",
 	.Woff         = "font/woff",
@@ -116,5 +149,8 @@ _mime_to_content_type := [Mime_Type]string{
 }
 
 mime_to_content_type :: proc(m: Mime_Type) -> string {
+	if int(m) < 0 || int(m) >= len(_mime_to_content_type) {
+		return _mime_to_content_type[.Octet_Stream]
+	}
 	return _mime_to_content_type[m]
 }

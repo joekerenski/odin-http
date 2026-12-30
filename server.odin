@@ -166,6 +166,8 @@ listen :: proc(
 	endpoint: net.Endpoint = Default_Endpoint,
 	opts: Server_Opts = Default_Server_Opts,
 ) -> (err: Listen_Error) {
+	atomic_store(&s.closing, false)
+	atomic_store(&s.listener_shut, false)
 	s.opts = opts
 	// Zero values mean "use the default", so a partially filled `Server_Opts{...}` stays safe.
 	if s.opts.limit_request_line <= 0 { s.opts.limit_request_line = Default_Server_Opts.limit_request_line }
@@ -204,7 +206,6 @@ listen :: proc(
 	if listen_err != nil {
 		nbio.release_thread_event_loop()
 		server_tls_destroy(s)
-		atomic_store(&s.closing, true)
 		return listen_err
 	}
 	s.tcp_sock = sock
@@ -212,18 +213,35 @@ listen :: proc(
 }
 
 serve :: proc(s: ^Server, h: Handler) -> (err: net.Network_Error) {
-	if atomic_load(&s.closing) { return }
+	orig_temp := context.temp_allocator
+	defer context.temp_allocator = orig_temp
+
+	if atomic_load(&s.closing) {
+		// Never started (shut down before serving): release what `listen` acquired so it doesn't
+		// leak or leave the socket open.
+		net.shutdown(s.tcp_sock, .Both)
+		net.close(s.tcp_sock)
+		server_tls_destroy(s)
+		nbio.release_thread_event_loop()
+		return
+	}
 	s.handler = h
 
-	if s.opts.thread_count == 0 {
+	if s.opts.thread_count <= 0 {
 		s.opts.thread_count = os.get_processor_core_count()
 	}
 
 	thread_count := max(1, s.opts.thread_count)
-	sync.wait_group_add(&s.threads_closed, thread_count)
 	s.threads = make([]Server_Thread, thread_count, s.conn_allocator)
+	sync.wait_group_add(&s.threads_closed, 1) // The main thread below.
 	for &td in s.threads[1:] {
+		// Add before starting: the thread may finish before this loop continues.
+		sync.wait_group_add(&s.threads_closed, 1)
 		td.thread = thread.create_and_start_with_poly_data2(s, &td, _server_thread_init, context)
+		if td.thread == nil {
+			log.error("could not create server thread")
+			sync.wait_group_done(&s.threads_closed)
+		}
 	}
 
 	_server_thread_init(s, &s.threads[0])
@@ -234,8 +252,11 @@ serve :: proc(s: ^Server, h: Handler) -> (err: net.Network_Error) {
 
 	net.shutdown(s.tcp_sock, .Both)
 	net.close(s.tcp_sock)
-	for t in s.threads[1:] { thread.destroy(t.thread) }
+	for t in s.threads[1:] {
+		if t.thread != nil { thread.destroy(t.thread) }
+	}
 	delete(s.threads, s.conn_allocator)
+	s.threads = nil
 	server_tls_destroy(s)
 
 	return nil
@@ -253,6 +274,7 @@ listen_and_serve :: proc(
 }
 
 _server_thread_init :: proc(s: ^Server, ttd: ^Server_Thread) {
+	orig_temp := context.temp_allocator
 	td = ttd
 	td.server = s
 
@@ -271,13 +293,21 @@ _server_thread_init :: proc(s: ^Server, ttd: ^Server_Thread) {
 				log.errorf("server thread could not acquire an event loop: %v", err)
 			}
 			delete(td.conns)
+			context.temp_allocator = orig_temp
+			if orig_temp.procedure == runtime.default_temp_allocator_proc {
+				runtime.default_temp_allocator_destroy(auto_cast orig_temp.data)
+			}
 			sync.wait_group_done(&s.threads_closed)
 			return
 		}
 	}
 
-	td.event_loop = nbio.current_thread_event_loop()
-	response_mailbox_open(td.event_loop)
+	loop := nbio.current_thread_event_loop()
+	{
+		sync.guard(&s.wake_mu)
+		td.event_loop = loop
+	}
+	response_mailbox_open(loop)
 
 	// Start keeping track of and caching the date for the required date header.
 	server_date_start(td)
@@ -311,8 +341,11 @@ _server_thread_init :: proc(s: ^Server, ttd: ^Server_Thread) {
 
 	log.debug("event loop end")
 
-	if td != &s.threads[0] {
-		runtime.default_temp_allocator_destroy(auto_cast context.temp_allocator.data)
+	// Callbacks replaced `context.temp_allocator` with a connection arena (which is already gone).
+	// Restore this thread's allocator before destroying the thread's default temp allocator.
+	context.temp_allocator = orig_temp
+	if td != &s.threads[0] && orig_temp.procedure == runtime.default_temp_allocator_proc {
+		runtime.default_temp_allocator_destroy(auto_cast orig_temp.data)
 	}
 	sync.wait_group_done(&s.threads_closed)
 }
@@ -408,15 +441,27 @@ _server_thread_shutdown :: proc(s: ^Server, loc := #caller_location) {
 		server_sweep_conns(td)
 
 		// Give up on connections that don't finish even after being shut down: their handler never
-		// responded and has no I/O pending. Their memory is leaked on purpose, the handler may
-		// still hold on to the request/response.
+		// responded and has no I/O pending.
 		if forced && time.tick_since(start) > 2 * s.opts.shutdown_timeout + 2 * Conn_Close_Delay {
-			log.warnf("shutdown: abandoning %i connections whose handlers never responded", len(td.conns))
-			// Their sockets have no I/O pending (and the loop goes away), close them so the
-			// file descriptors don't leak with the memory.
-			for sock in td.conns {
-				net.close(sock)
+			abandoned := make([dynamic]net.TCP_Socket, 0, len(td.conns), context.allocator)
+			pending := 0
+			for sock, conn in td.conns {
+				if connection_has_pending_io(conn) {
+					// Closing a socket with an operation still in flight can make nbio act on a
+					// recycled descriptor; leave it to the loop's final cleanup instead.
+					pending += 1
+					continue
+				}
+				append(&abandoned, sock)
 			}
+			log.warnf("shutdown: abandoning %i connections whose handlers never responded (%i still have pending I/O)", len(td.conns), pending)
+			for sock in abandoned {
+				conn := td.conns[sock]
+				delete_key(&td.conns, sock)
+				net.close(sock)
+				connection_destroy_abandoned(conn)
+			}
+			delete(abandoned)
 			break
 		}
 
@@ -447,7 +492,7 @@ on_interrupt_server: Atomic(^Server)
 @(private)
 interrupt_count: Atomic(int)
 
-// Registers a SIGINT handler to shutdown the server gracefully. A second SIGINT exits immediately.
+// Registers SIGINT and SIGTERM handlers to shutdown the server gracefully. A second signal exits immediately.
 //
 // Call this before `serve`. Only one server can be registered.
 server_shutdown_on_interrupt :: proc(s: ^Server) {
@@ -455,11 +500,13 @@ server_shutdown_on_interrupt :: proc(s: ^Server) {
 
 	// Only async-signal-safe things happen here: an atomic increment and _Exit. The server
 	// notices the interrupt from a timer on its first thread.
-	libc.signal(libc.SIGINT, proc "c" (_: i32) {
+	signal_handler :: proc "c" (_: i32) {
 		if sync.atomic_add(&interrupt_count.raw, 1) >= 1 {
 			libc._Exit(1)
 		}
-	})
+	}
+	libc.signal(libc.SIGINT, signal_handler)
+	libc.signal(libc.SIGTERM, signal_handler)
 }
 
 @(private)
@@ -643,7 +690,7 @@ connection_close :: proc(c: ^Connection, loc := #caller_location) {
 	*/
 	reading := c.recv_done != nil || (c.tls != nil && c.tls.reading)
 	if !reading && !atomic_load(&c.server.closing) {
-		if len(c.scanner.buf) == 0 {
+		if c.tls == nil && len(c.scanner.buf) == 0 {
 			// A hijacked connection's scanner is gone: the same allocator as `scanner_init`.
 			if c.scanner.buf.allocator.procedure == nil { c.scanner.buf.allocator = c.server.conn_allocator }
 			resize(&c.scanner.buf, INIT_BUF_SIZE)
@@ -663,6 +710,10 @@ connection_linger :: proc(c: ^Connection, until: time.Time) {
 		connection_linger_done(c)
 		return
 	}
+	if c.tls != nil {
+		connection_linger_tls(c, until)
+		return
+	}
 	nbio.recv_poly2(c.socket, {c.scanner.buf[:]}, c, until, proc(op: ^nbio.Operation, c: ^Connection, until: time.Time) {
 		if op.recv.err != nil || op.recv.received == 0 {
 			connection_linger_done(c)
@@ -672,12 +723,82 @@ connection_linger :: proc(c: ^Connection, until: time.Time) {
 	}, timeout = left)
 }
 
+// TLS-aware lingering close: drain ciphertext through the TLS session and discard the decrypted
+// data, instead of reading raw plaintext bytes off a TLS connection.
+@(private)
+connection_linger_tls :: proc(c: ^Connection, until: time.Time) {
+	left := time.diff(nbio.now(), until)
+	t := c.tls
+	if left <= 0 || t == nil || !c.lingering {
+		connection_linger_done(c)
+		return
+	}
+	nbio.recv_poly2(c.socket, {t.cin}, c, until, proc(op: ^nbio.Operation, c: ^Connection, until: time.Time) {
+		t := c.tls
+		if !c.lingering || t == nil { return }
+		if op.recv.err != nil || op.recv.received <= 0 {
+			connection_linger_done(c)
+			return
+		}
+		tls_engine.feed(t.session, t.cin[:op.recv.received])
+		discard: [4096]byte
+		for {
+			n, res := tls_engine.read(t.session, discard[:])
+			if n > 0 { continue }
+			if res == .Closed || res == .Failed {
+				connection_linger_done(c)
+				return
+			}
+			break
+		}
+		tls_flush(c)
+		connection_linger_tls(c, until)
+	}, timeout = left)
+}
+
 @(private="file")
 connection_linger_done :: proc(c: ^Connection) {
 	// Cleared before the socket is closed: from then on its descriptor can belong to another
 	// connection, which the shutdown (that ends lingering, see `_server_thread_shutdown`) must not touch.
 	c.lingering = false
 	connection_finish_close(nil, c)
+}
+
+// Whether the connection has an nbio operation (or a close timer) that could still reference it.
+@(private)
+connection_has_pending_io :: proc(c: ^Connection) -> bool {
+	if c.hijack != nil { return true }
+	if c.recv_done != nil || c.send_done != nil || c.send_buf != nil || c.lingering { return true }
+	if c.continue_state != nil { return true }
+	if c.response_stream != nil && c.response_stream._sending { return true }
+	if t := c.tls; t != nil {
+		if t.reading || t.writing || t.recv_done != nil || t.send_done != nil { return true }
+	}
+	if _, has_file := c.loop.res._file.?; has_file { return true }
+	// Closing connections may have a close/timeout operation pending.
+	if c.state >= .Closing { return true }
+	return false
+}
+
+// Frees a connection abandoned during shutdown; only called when no I/O is pending.
+@(private)
+connection_destroy_abandoned :: proc(c: ^Connection) {
+	c.state = .Closed
+	if c.hijack != nil {
+		free(c.hijack, c.server.conn_allocator)
+		c.hijack = nil
+	}
+	if s := c.response_stream; s != nil {
+		delete(s._out)
+		delete(s._inflight)
+		c.response_stream = nil
+	}
+	tls_conn_destroy(c)
+	virtual.arena_destroy(&c.temp_allocator)
+	scanner_destroy(&c.scanner)
+	server := c.server
+	free(c, server.conn_allocator)
+	sync.atomic_sub(&server.conn_count.raw, 1)
 }
 
 // Closes the socket and frees the connection, once the TLS layer has nothing in flight.
@@ -864,6 +985,9 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 		// received prior to the request-line.
 		if len(token) == 0 {
 			log.debug("first request line empty, skipping in interest of robustness")
+			// The skipped CRLF must not reset the head timeout back to the idle timeout.
+			opts := l.conn.server.opts
+			l.conn.scanner.deadline = time.time_add(nbio.now(), opts.header_timeout) if opts.header_timeout > 0 else {}
 			scanner_scan(&l.conn.scanner, loop, on_rline2)
 			return
 		}

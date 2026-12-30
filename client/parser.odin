@@ -117,6 +117,10 @@ parser_feed :: proc(p: ^Parser, data: []byte) -> (consumed: int, err: Error) {
 			}
 			raw := data[pos:pos + nl]
 			pos += nl + 1
+			#partial switch p.state {
+			case .Chunk_Size, .Chunk_Data_End:
+				if len(raw) > MAX_CHUNK_LINE { return pos, .Invalid_Response }
+			}
 			// CRLF, or a bare LF (RFC 9112 2.2).
 			line := string(raw[:len(raw) - 1] if len(raw) > 0 && raw[len(raw) - 1] == '\r' else raw)
 			parse_line(p, line, nl + 1) or_return
@@ -310,7 +314,7 @@ body_framing :: proc(p: ^Parser) -> Error {
 		return .None
 	}
 
-	if p.head_request || p.status == 204 || p.status == 304 {
+	if p.head_request || p.status == 204 || p.status == 205 || p.status == 304 {
 		p.state = .Done
 		return .None
 	}

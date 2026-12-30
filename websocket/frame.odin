@@ -75,8 +75,9 @@ parse_header :: proc "contextless" (buf: []byte, require_mask: bool, allowed_rsv
 	case 127:
 		if len(buf) < n + 8 { return {}, 0, .Need_More }
 		v, _ := endian.get_u64(buf[n:], .Big)
-		// The most significant bit must be 0, and the minimal encoding must be used.
-		if v >> 63 != 0 || v <= 0xFFFF { return {}, 0, .Protocol_Error }
+		// The most significant bit must be 0, the minimal encoding must be used, and the length
+		// must fit in an `int`.
+		if v >> 63 != 0 || v <= 0xFFFF || v > u64(max(int)) { return {}, 0, .Protocol_Error }
 		h.payload_len = int(v)
 		n += 8
 	case:

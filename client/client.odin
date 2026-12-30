@@ -215,6 +215,8 @@ request_init :: proc(r: ^Request, method := http.Method.Get, allocator := contex
 	http.headers_init(&r.headers, allocator)
 	r.cookies = make([dynamic]http.Cookie, allocator)
 	bytes.buffer_init_allocator(&r.body, 0, 0, allocator)
+	r.source = {}
+	r._file = nil
 }
 
 // Destroys the request.
@@ -226,15 +228,24 @@ request_destroy :: proc(r: ^Request) {
 	bytes.buffer_destroy(&r.body)
 	if r._file != nil { file_source_destroy(r._file) }
 	r._file = nil
+	r.source = {}
 }
 
 // Sets the body to `v` as JSON (and the method to POST if it was GET).
 with_json :: proc(r: ^Request, v: any, opt: json.Marshal_Options = {}) -> json.Marshal_Error {
+	allocator := r.body.buf.allocator
+	if allocator.procedure == nil { allocator = context.allocator }
+	tmp: bytes.Buffer
+	bytes.buffer_init_allocator(&tmp, 0, 0, allocator)
+	stream := bytes.buffer_to_stream(&tmp)
+	if err := json.marshal_to_writer(io.to_writer(stream), v, opt); err != nil {
+		bytes.buffer_destroy(&tmp)
+		return err
+	}
+	bytes.buffer_destroy(&r.body)
+	r.body = tmp
 	if r.method == .Get { r.method = .Post }
 	http.headers_set_content_type(&r.headers, http.mime_to_content_type(.Json))
-
-	stream := bytes.buffer_to_stream(&r.body)
-	json.marshal_to_writer(io.to_writer(stream), v, opt) or_return
 	return nil
 }
 

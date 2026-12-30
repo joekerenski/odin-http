@@ -1,6 +1,8 @@
 package tests_unit
 
+import "core:mem"
 import "core:path/filepath"
+import "core:strings"
 import "core:testing"
 
 import http "../.."
@@ -240,6 +242,93 @@ url_parsing :: proc(t: ^testing.T) {
 	testing.expectf(t, u.host == "example.com" && u.path == "", "%v", u)
 	u = http.url_parse("/")
 	testing.expect(t, u.path == "/")
+}
+
+@(test)
+status_from_string_strict :: proc(t: ^testing.T) {
+	s, ok := http.status_from_string("200")
+	testing.expect(t, ok && s == .OK)
+	s, ok = http.status_from_string("404")
+	testing.expect(t, ok && s == .Not_Found)
+
+	for bad in ([]string{"", "20", "2000", "2:0", "2a0", " 200", "200 ", "000", "-20", "+20", "999"}) {
+		_, ok = http.status_from_string(bad)
+		testing.expectf(t, !ok, "status_from_string(%q) should be rejected", bad)
+	}
+}
+
+@(test)
+version_write_always_writes_minor :: proc(t: ^testing.T) {
+	testing.expect_value(t, http.version_string({1, 0}, context.temp_allocator), "HTTP/1.0")
+	testing.expect_value(t, http.version_string({1, 1}, context.temp_allocator), "HTTP/1.1")
+	testing.expect_value(t, http.version_string({2, 0}, context.temp_allocator), "HTTP/2.0")
+
+	b := strings.builder_make(context.temp_allocator)
+	testing.expect_value(t, http.version_write(strings.to_writer(&b), {1, 0}), nil)
+	testing.expect_value(t, strings.to_string(b), "HTTP/1.0")
+}
+
+@(test)
+trailer_hop_by_hop_forbidden :: proc(t: ^testing.T) {
+	for key in ([]string{
+		"connection", "keep-alive", "upgrade", "te", "proxy-connection", "trailer",
+		"transfer-encoding", "content-length", "host",
+	}) {
+		testing.expectf(t, !http.header_allowed_trailer(key), "trailer field %q must be rejected", key)
+	}
+	testing.expect(t, http.header_allowed_trailer("x-t"))
+}
+
+@(test)
+header_parse_cookie_join_and_allocator_ownership :: proc(t: ^testing.T) {
+	key_track, val_track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&key_track, context.allocator)
+	mem.tracking_allocator_init(&val_track, context.allocator)
+	defer mem.tracking_allocator_destroy(&key_track)
+	defer mem.tracking_allocator_destroy(&val_track)
+	key_alloc := mem.tracking_allocator(&key_track)
+	val_alloc := mem.tracking_allocator(&val_track)
+
+	h: http.Headers
+	http.headers_init(&h, key_alloc)
+	defer {
+		for k, v in h._kv {
+			delete(k, key_alloc)
+			delete(v, val_alloc)
+		}
+		delete(h._kv)
+	}
+
+	key, ok := http.header_parse(&h, "Cookie: a=1", val_alloc)
+	testing.expect(t, ok && key == "cookie")
+	key, ok = http.header_parse(&h, "Cookie: b=2", val_alloc)
+	testing.expect(t, ok && key == "cookie")
+	cookie, has_cookie := http.headers_get_unsafe(h, "cookie")
+	testing.expectf(t, has_cookie && cookie == "a=1; b=2", "cookies joined as %q", cookie)
+
+	key, ok = http.header_parse(&h, "X-Test: first", val_alloc)
+	testing.expect(t, ok && key == "x-test")
+	key, ok = http.header_parse(&h, "X-Test: second", val_alloc)
+	testing.expect(t, ok && key == "x-test")
+	combined, _ := http.headers_get_unsafe(h, "x-test")
+	testing.expect_value(t, combined, "first, second")
+
+	key, ok = http.header_parse(&h, "Content-Length: 5", val_alloc)
+	testing.expect(t, ok && key == "content-length")
+	key, ok = http.header_parse(&h, "Content-Length: 5", val_alloc)
+	testing.expect(t, ok && key == "content-length")
+
+	for k, v in h._kv {
+		delete(k, key_alloc)
+		delete(v, val_alloc)
+	}
+	delete(h._kv)
+	h = {}
+
+	testing.expectf(t, len(key_track.bad_free_array) == 0, "bad frees on key allocator: %v", key_track.bad_free_array)
+	testing.expectf(t, len(val_track.bad_free_array) == 0, "bad frees on value allocator: %v", val_track.bad_free_array)
+	testing.expectf(t, len(key_track.allocation_map) == 0, "%v key allocations leaked", len(key_track.allocation_map))
+	testing.expectf(t, len(val_track.allocation_map) == 0, "%v value allocations leaked", len(val_track.allocation_map))
 }
 
 @(test)

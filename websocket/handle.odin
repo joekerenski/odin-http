@@ -99,31 +99,46 @@ mailboxes_mu: sync.Mutex
 mailboxes: map[^nbio.Event_Loop]^Mailbox
 
 @(private)
+mail_bytes :: proc(m: Mail) -> int {
+	return size_of(Mail) + len(m.data) + len(m.ids) * size_of(u64)
+}
+
+@(private)
 post :: proc(h: Handle, m: Mail) {
 	allocator := runtime.heap_allocator()
 	m := m
 
-	sync.guard(&mailboxes_mu)
-	mb := mailboxes[h.loop]
-	if mb == nil || !mb.open || mb.bytes + len(m.data) > MAILBOX_LIMIT {
-		delete(m.ids, allocator)
-		return
-	}
-
+	// Copy before taking the lock: allocation and copying shouldn't hold up other threads.
 	if len(m.data) > 0 {
 		data := make([]byte, len(m.data), allocator)
 		copy(data, m.data)
 		m.data = data
+	} else {
+		m.data = nil
 	}
-	if mb.mail.allocator.procedure == nil { mb.mail.allocator = allocator }
-	append(&mb.mail, m)
-	mb.bytes += len(m.data)
+	cost := mail_bytes(m)
 
-	if !mb.waking {
-		mb.waking = true
-		// While the mailbox is open its loop is alive (its connections are on it), and holding the
-		// lock keeps it open until this is queued.
-		nbio.timeout_poly(0, mb, drain, l = mb.loop)
+	keep := false
+	{
+		if sync.guard(&mailboxes_mu) {
+			mb := mailboxes[h.loop]
+			if mb != nil && mb.open && cost <= MAILBOX_LIMIT - mb.bytes {
+				if mb.mail.allocator.procedure == nil { mb.mail.allocator = allocator }
+				append(&mb.mail, m)
+				mb.bytes += cost
+				if !mb.waking {
+					mb.waking = true
+					// While the mailbox is open its loop is alive (its connections are on it), and
+					// holding the lock keeps it open until this is queued.
+					nbio.timeout_poly(0, mb, drain, l = mb.loop)
+				}
+				keep = true
+			}
+		}
+	}
+	if !keep {
+		delete(m.data, allocator)
+		delete(m.ids, allocator)
 	}
 }
 

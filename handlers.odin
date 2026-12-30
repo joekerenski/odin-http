@@ -4,7 +4,6 @@ import "base:runtime"
 
 import "core:net"
 import "core:strconv"
-import "core:strings"
 import "core:sync"
 import "core:time"
 
@@ -74,16 +73,38 @@ Rate_Limit_Opts :: struct {
 }
 
 Rate_Limit_Data :: struct {
-	opts:       ^Rate_Limit_Opts,
-	next_sweep: time.Time,
-	hits:       map[net.Address]int,
-	allocator:  runtime.Allocator,
-	mu:         sync.Mutex,
+	opts:        ^Rate_Limit_Opts,
+	next_sweep:  time.Time,
+	hits:        map[net.Address]int,
+	allocator:   runtime.Allocator,
+	// Effective limit, after applying the default when `opts.max_clients` is zero.
+	max_clients: int,
+	mu:          sync.Mutex,
 }
 
 rate_limit_destroy :: proc(data: ^Rate_Limit_Data) {
 	sync.guard(&data.mu)
 	delete(data.hits)
+	data.hits = nil
+}
+
+// Returns the `n`-th comma-separated entry from the right, or false if there aren't that many.
+@(private="file")
+xff_entry_from_right :: proc(xff: string, n: int) -> (entry: string, found: bool) {
+	end := len(xff)
+	commas := 0
+	for i := len(xff) - 1; i >= 0; i -= 1 {
+		if xff[i] != ',' { continue }
+		if commas + 1 == n {
+			return xff[i + 1:end], true
+		}
+		commas += 1
+		end = i
+	}
+	if commas + 1 == n {
+		return xff[:end], true
+	}
+	return "", false
 }
 
 // The address a request is attributed to: the TCP peer, or with `trusted_proxies > 0` the matching
@@ -95,9 +116,10 @@ request_client_key :: proc(req: ^Request, trusted_proxies: int) -> net.Address {
 	if trusted_proxies > 0 {
 		if xff, has := headers_get_unsafe(req.headers, "x-forwarded-for"); has {
 			// The proxies each appended one entry, the one we want is `trusted_proxies` from the right.
-			entries := strings.split(xff, ",", context.temp_allocator)
-			if idx := len(entries) - trusted_proxies; idx >= 0 {
-				if parsed := net.parse_address(trim_ows(entries[idx])); parsed != nil {
+			// Scan backwards instead of splitting so this is allocation-free.
+			entry, found := xff_entry_from_right(xff, trusted_proxies)
+			if found {
+				if parsed := net.parse_address(trim_ows(entry)); parsed != nil {
 					addr = parsed
 				}
 			}
@@ -118,8 +140,15 @@ rate_limit :: proc(data: ^Rate_Limit_Data, next: ^Handler, opts: ^Rate_Limit_Opt
 	h: Handler
 	h.next = next
 
-	if opts.max_clients <= 0 { opts.max_clients = 100_000 }
+	if opts.max_clients <= 0 {
+		data.max_clients = 100_000
+	} else {
+		data.max_clients = opts.max_clients
+	}
 
+	if data.hits != nil {
+		delete(data.hits)
+	}
 	data.opts = opts
 	data.allocator = allocator
 	data.hits = make(map[net.Address]int, 16, allocator)
@@ -146,7 +175,7 @@ rate_limit :: proc(data: ^Rate_Limit_Data, next: ^Handler, opts: ^Rate_Limit_Opt
 			if hits, tracked := &data.hits[key]; tracked {
 				hits^ += 1
 				limited = hits^ > data.opts.max
-			} else if len(data.hits) >= data.opts.max_clients {
+			} else if len(data.hits) >= data.max_clients {
 				limited = true
 			} else {
 				data.hits[key] = 1

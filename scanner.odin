@@ -78,10 +78,27 @@ scanner_destroy :: proc(s: ^Scanner) {
 	delete(s.buf)
 }
 
+SCANNER_SHRINK_THRESHOLD :: 64 * 1024
+
 scanner_reset :: proc(s: ^Scanner) {
 	remove_range(&s.buf, 0, s.start)
 	s.end   -= s.start
 	s.start  = 0
+
+	// Don't keep a large buffer allocated by one big request pinned on an idle keep-alive
+	// connection. Keep the bytes already buffered for the next request.
+	if cap(s.buf) > SCANNER_SHRINK_THRESHOLD {
+		target := INIT_BUF_SIZE
+		for target < s.end + INIT_BUF_SIZE && target < cap(s.buf) {
+			target *= 2
+		}
+		if target < cap(s.buf) {
+			new_buf := make([dynamic]byte, target, target, s.buf.allocator)
+			copy(new_buf[:s.end], s.buf[:s.end])
+			delete(s.buf)
+			s.buf = new_buf
+		}
+	}
 
 	s.split                        = scan_lines
 	s.split_data                   = nil

@@ -33,6 +33,8 @@ client_ctx :: proc(ca_file := "") -> ^SSL_CTX {
 			SSL_CTX_free(ctx)
 			return nil
 		}
+		SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION)
+		SSL_CTX_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_RELEASE_BUFFERS, nil)
 		SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nil)
 		return ctx
 	}

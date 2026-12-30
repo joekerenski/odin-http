@@ -145,12 +145,40 @@ is_compressible_type :: proc(ct: string) -> bool {
 	return false
 }
 
+@(private="file")
+cache_control_no_transform :: proc(cc: string) -> bool {
+	s := cc
+	for {
+		comma := -1
+		for i in 0 ..< len(s) {
+			if s[i] == ',' { comma = i; break }
+		}
+		elem := trim_ows(s if comma < 0 else s[:comma])
+		name := elem
+		for i in 0 ..< len(elem) {
+			if elem[i] == '=' { name = trim_ows(elem[:i]); break }
+		}
+		if ascii_equal_fold(name, "no-transform") { return true }
+		if comma < 0 { return false }
+		s = s[comma + 1:]
+	}
+}
+
+@(private="file")
+has_strong_etag :: proc(etag: string) -> bool {
+	et := trim_ows(etag)
+	return !strings.has_prefix(et, "W/")
+}
+
 // Called from `response_send_got_body` when the `compress` middleware ran on this response.
 @(private)
 response_maybe_compress :: proc(r: ^Response, conn: ^Connection) {
 	if !r._compress_vary || r._file != nil { return }
 	if status_is_informational(r.status) || r.status == .No_Content || r.status == .Not_Modified { return }
+	if r.status == .Partial_Content { return }
 	if headers_has_unsafe(r.headers, "content-encoding") { return }
+	if cc, has := headers_get_unsafe(r.headers, "cache-control"); has && cache_control_no_transform(cc) { return }
+	if etag, has := headers_get_unsafe(r.headers, "etag"); has && has_strong_etag(etag) { return }
 
 	ct, _ := headers_get_unsafe(r.headers, "content-type")
 	if !is_compressible_type(ct) { return }

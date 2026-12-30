@@ -111,6 +111,7 @@ body_stream :: proc(req: ^Request, max_length: int, user_data: rawptr, cb: Body_
 		st := (^Body_Stream)(c.continue_state)
 		c.continue_state = nil
 		st.waiting = false
+		response_stream_continue_sent(c)
 		if !ok {
 			stream_piece(st, nil, true, .Unknown)
 			return
@@ -321,7 +322,7 @@ stream_drive :: proc(st: ^Body_Stream) {
 
 		if st.abandoned {
 			if p.done || !stream_discard(st) {
-				response_send_decide(st.res)
+				stream_abandon_done(st)
 				return
 			}
 			continue
@@ -337,7 +338,7 @@ stream_drive :: proc(st: ^Body_Stream) {
 		if st.abandoned {
 			// Responded from the callback, discard the rest.
 			if !stream_discard(st) {
-				response_send_decide(st.res)
+				stream_abandon_done(st)
 				return
 			}
 			continue
@@ -347,6 +348,17 @@ stream_drive :: proc(st: ^Body_Stream) {
 		stream_scan(st)
 	}
 	st.driving = false
+}
+
+// The request body is settled (read or discarded): send the pending response, or let an incremental
+// response stream continue with its cleanup.
+@(private="file")
+stream_abandon_done :: proc(st: ^Body_Stream) {
+	if st.res._stream != nil {
+		response_stream_body_settled(st.res._stream)
+		return
+	}
+	response_send_decide(st.res)
 }
 
 /*

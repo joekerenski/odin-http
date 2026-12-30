@@ -94,10 +94,8 @@ version_parse :: proc(s: string) -> (version: Version, ok: bool) {
 version_write :: proc(w: io.Writer, v: Version) -> io.Error {
 	io.write_string(w, "HTTP/") or_return
 	io.write_rune(w, '0' + rune(v.major)) or_return
-	if v.minor > 0 {
-		io.write_rune(w, '.')
-		io.write_rune(w, '0' + rune(v.minor))
-	}
+	io.write_rune(w, '.') or_return
+	io.write_rune(w, '0' + rune(v.minor)) or_return
 
 	return nil
 }
@@ -158,8 +156,9 @@ header_parse :: proc(headers: ^Headers, line: string, allocator := context.temp_
 	value := trim_ows(line[colon + 1:])
 	(is_token(name) && is_field_value(value)) or_return
 
+	key_allocator := headers._kv.allocator if headers._kv.allocator.procedure != nil else context.temp_allocator
 	tmp_key := sanitize_key(headers^, name)
-	defer if !ok { delete(tmp_key, allocator) }
+	defer if !ok { delete(tmp_key, key_allocator) }
 
 	switch tmp_key {
 	case "host":
@@ -174,7 +173,7 @@ header_parse :: proc(headers: ^Headers, line: string, allocator := context.temp_
 		if cl, has_cl := headers_get_unsafe(headers^, "content-length"); has_cl {
 			a, _ := parse_content_length(cl)
 			(a == b) or_return
-			delete(tmp_key, allocator)
+			delete(tmp_key, key_allocator)
 			return "content-length", true
 		}
 	}
@@ -184,13 +183,15 @@ header_parse :: proc(headers: ^Headers, line: string, allocator := context.temp_
 	// the semantics of the message, by appending each subsequent field line
 	// value to the initial field line value in order, separated by a comma
 	// (",") and optional whitespace (OWS, defined in Section 5.6.3). For
-	// consistency, use comma SP.
+	// consistency, use comma SP. Cookie headers are the exception (RFC 6265 5.4):
+	// their field values are joined with semicolon SP instead.
 	key_ptr, value_ptr, just_inserted := headers_entry_unsafe(headers, tmp_key)
 	if just_inserted {
 		value = strings.clone(value, allocator)
 	} else {
-		value = strings.concatenate({value_ptr^, ", ", value}, allocator)
-		delete(tmp_key, allocator)
+		separator := "; " if tmp_key == "cookie" else ", "
+		value = strings.concatenate({value_ptr^, separator, value}, allocator)
+		delete(tmp_key, key_allocator)
 		delete(value_ptr^, allocator)
 	}
 	key = key_ptr^
@@ -216,6 +217,12 @@ header_allowed_trailer :: proc(key: string) -> bool {
 		// Message framing:
 		key != "transfer-encoding" &&
 		key != "content-length" &&
+		// Hop-by-hop fields:
+		key != "connection" &&
+		key != "keep-alive" &&
+		key != "upgrade" &&
+		key != "te" &&
+		key != "proxy-connection" &&
 		// Routing:
 		key != "host" &&
 		// Request modifiers:

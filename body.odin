@@ -3,8 +3,8 @@ package http
 import "core:bufio"
 import "core:io"
 import "core:log"
+import "core:mem"
 import "core:mem/virtual"
-import "core:net"
 import "core:strings"
 
 Body :: string
@@ -32,7 +32,10 @@ Do not call this more than once.
 body :: proc(req: ^Request, max_length: int = -1, user_data: rawptr, cb: Body_Callback) {
 	assert(req._body_ok == nil, "you can only call body (or body_stream) once per request")
 
-	limit := req._scanner.connection.server.opts.max_body_size
+	conn := req._scanner.connection
+	context.temp_allocator = virtual.arena_allocator(&conn.temp_allocator)
+
+	limit := conn.server.opts.max_body_size
 	if max_length > -1 && max_length < limit {
 		limit = max_length
 	}
@@ -50,6 +53,9 @@ body :: proc(req: ^Request, max_length: int = -1, user_data: rawptr, cb: Body_Ca
 		}
 	case .Chunked:
 	}
+
+	conn.loop.res._body_in_progress = true
+	conn.loop.res._body_abandoned   = false
 
 	if req._expect_continue {
 		_body_send_continue(req, limit, user_data, cb)
@@ -92,8 +98,18 @@ _body_send_continue :: proc(req: ^Request, limit: int, user_data: rawptr, cb: Bo
 		context.temp_allocator = virtual.arena_allocator(&c.temp_allocator)
 		st := (^Continue_State)(c.continue_state)
 		c.continue_state = nil
+		response_stream_continue_sent(c)
 		if !ok {
 			st.req._body_ok = false
+			res := &c.loop.res
+			res._body_in_progress = false
+			if res._body_abandoned {
+				res._body_abandoned = false
+				if res._stream != nil {
+					response_stream_body_settled(res._stream)
+					return
+				}
+			}
 			st.cb(st.user_data, "", .Unknown)
 			return
 		}
@@ -107,44 +123,140 @@ Parses a URL encoded body, aka bodies with the 'Content-Type: application/x-www-
 Key&value pairs are percent decoded and put in a map.
 */
 body_url_encoded :: proc(plain: Body, allocator := context.temp_allocator) -> (res: map[string]string, ok: bool) {
-
-	insert :: proc(m: ^map[string]string, plain: string, keys: int, vals: int, end: int, allocator := context.temp_allocator) -> bool {
-		has_value := vals != -1
-		key_end   := vals - 1 if has_value else end
-		key       := plain[keys:key_end]
-		val       := plain[vals:end] if has_value else ""
-
-		// PERF: this could be a hot spot and I don't like that we allocate the decoded key and value here.
-		keye := (net.percent_decode(key, allocator) or_return) if strings.index_byte(key, '%') > -1 else key
-		vale := (net.percent_decode(val, allocator) or_return) if has_value && strings.index_byte(val, '%') > -1 else val
-
-		m[keye] = vale
-		return true
-	}
-
 	count := 1
 	for b in plain {
 		if b == '&' { count += 1 }
 	}
 
 	queries := make(map[string]string, count, allocator)
+	owned: [dynamic]string
+	owned.allocator = allocator
+
+	cleanup := proc(queries: ^map[string]string, owned: ^[dynamic]string, allocator: mem.Allocator) {
+		for s in owned^ {
+			delete(s, allocator)
+		}
+		delete(owned^)
+		delete(queries^)
+	}
+
+	insert :: proc(
+		m: ^map[string]string,
+		owned: ^[dynamic]string,
+		plain: string,
+		keys: int,
+		vals: int,
+		end: int,
+		allocator: mem.Allocator,
+	) -> bool {
+		has_value := vals != -1
+		key_end   := vals - 1 if has_value else end
+		key       := plain[keys:key_end]
+		val       := plain[vals:end] if has_value else ""
+
+		keye, key_owned, key_ok := _form_url_decode_component(key, allocator)
+		if !key_ok { return false }
+
+		vale := ""
+		val_owned := false
+		if has_value {
+			val_ok: bool
+			vale, val_owned, val_ok = _form_url_decode_component(val, allocator)
+			if !val_ok {
+				if key_owned { delete(keye, allocator) }
+				return false
+			}
+		}
+
+		if key_owned { append(owned, keye) }
+		if val_owned { append(owned, vale) }
+		m[keye] = vale
+		return true
+	}
 
 	keys := 0
 	vals := -1
 	for b, i in plain {
 		switch b {
 		case '=':
-			vals = i + 1
+			if vals == -1 { vals = i + 1 }
 		case '&':
-			insert(&queries, plain, keys, vals, i) or_return
+			if !insert(&queries, &owned, plain, keys, vals, i, allocator) {
+				cleanup(&queries, &owned, allocator)
+				return nil, false
+			}
 			keys = i + 1
 			vals = -1
 		}
 	}
 
-	insert(&queries, plain, keys, vals, len(plain)) or_return
-
+	if !insert(&queries, &owned, plain, keys, vals, len(plain), allocator) {
+		cleanup(&queries, &owned, allocator)
+		return nil, false
+	}
+	delete(owned)
 	return queries, true
+}
+
+// Decodes one `application/x-www-form-urlencoded` name or value: `+` is a space, then %XX escapes.
+@(private)
+_form_url_decode_component :: proc(s: string, allocator: mem.Allocator) -> (out: string, allocated: bool, ok: bool) {
+	if strings.index_any(s, "%+") < 0 {
+		return s, false, true
+	}
+
+	hex_val :: proc(c: byte) -> (int, bool) {
+		switch c {
+		case '0' ..= '9': return int(c - '0'), true
+		case 'a' ..= 'f': return int(c - 'a' + 10), true
+		case 'A' ..= 'F': return int(c - 'A' + 10), true
+		}
+		return 0, false
+	}
+
+	b, berr := strings.builder_make_len_cap(0, len(s), allocator)
+	if berr != nil { return "", false, false }
+	failed := false
+
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '+':
+			strings.write_byte(&b, ' ')
+			i += 1
+		case '%':
+			if i + 1 < len(s) && s[i + 1] == '%' {
+				strings.write_byte(&b, '%')
+				i += 2
+				continue
+			}
+			if i + 2 >= len(s) {
+				failed = true
+				break
+			}
+			hi, hi_ok := hex_val(s[i + 1])
+			if !hi_ok {
+				failed = true
+				break
+			}
+			lo, lo_ok := hex_val(s[i + 2])
+			if !lo_ok {
+				failed = true
+				break
+			}
+			strings.write_byte(&b, byte(hi << 4 | lo))
+			i += 3
+		case:
+			strings.write_byte(&b, s[i])
+			i += 1
+		}
+		if failed { break }
+	}
+
+	if failed {
+		strings.builder_destroy(&b)
+		return "", false, false
+	}
+	return strings.to_string(b), true, true
 }
 
 // Returns an appropriate status code for the given body error.
@@ -200,11 +312,31 @@ _body_length :: proc(req: ^Request, user_data: rawptr, cb: Body_Callback) {
 
 	scanner_scan(req._scanner, st, proc(st: rawptr, token: string, err: bufio.Scanner_Error) {
 		st := cast(^Length_State)st
+		conn := st.req._scanner.connection
+		context.temp_allocator = virtual.arena_allocator(&conn.temp_allocator)
+		res := &conn.loop.res
+		res._body_in_progress = false
+
 		if err != nil {
+			st.req._body_ok = false
+			if res._body_abandoned {
+				res._body_abandoned = false
+				if res._stream != nil {
+					response_stream_body_settled(res._stream)
+					return
+				}
+			}
 			st.cb(st.user_data, "", err)
 			return
 		}
 		st.req._body_ok = true
+		if res._body_abandoned {
+			res._body_abandoned = false
+			if res._stream != nil {
+				response_stream_body_settled(res._stream)
+				return
+			}
+		}
 		st.cb(st.user_data, token, nil)
 	})
 }
@@ -226,110 +358,11 @@ header section. Fields that are not allowed in trailers are dropped.
 _body_chunked :: proc(req: ^Request, max_length: int, user_data: rawptr, cb: Body_Callback) {
 	req._body_ok = false
 
-	fail :: proc(s: ^Chunked_State, err: bufio.Scanner_Error) {
-		s.req._body_ok = false
-		s.cb(s.user_data, "", err)
-	}
-
-	scan_size_line :: proc(s: ^Chunked_State) {
-		s.req._scanner.max_token_size = MAX_CHUNK_LINE
-		s.req._scanner.split          = scan_lines
-		s.req._scanner.split_data     = nil
-		scanner_scan(s.req._scanner, s, on_scan)
-	}
-
-	on_scan :: proc(s: rawptr, size_line: string, err: bufio.Scanner_Error) {
-		s := cast(^Chunked_State)s
-
-		if err != nil {
-			fail(s, .Bad_Read_Count if err == .Too_Long else err)
-			return
-		}
-
-		size, ok := parse_chunk_size_line(size_line)
-		if !ok {
-			log.infof("Encountered an invalid chunk size when decoding a chunked body: %q", size_line)
-			fail(s, .Bad_Read_Count)
-			return
-		}
-
-		// Last chunk, start scanning trailer fields.
-		if size == 0 {
-			s.trailer_bytes_left = s.req._scanner.connection.server.opts.limit_headers
-			s.req._scanner.max_token_size = s.trailer_bytes_left
-			scanner_scan(s.req._scanner, s, on_scan_trailer)
-			return
-		}
-
-		if size > s.max_length - strings.builder_len(s.buf) {
-			fail(s, .Too_Long)
-			return
-		}
-
-		s.req._scanner.max_token_size = size
-		s.req._scanner.split          = scan_num_bytes
-		#assert(size_of(int) == size_of(uintptr))
-		s.req._scanner.split_data     = rawptr(uintptr(size))
-
-		scanner_scan(s.req._scanner, s, on_scan_chunk)
-	}
-
-	on_scan_chunk :: proc(s: rawptr, token: string, err: bufio.Scanner_Error) {
-		s := cast(^Chunked_State)s
-
-		if err != nil {
-			fail(s, err)
-			return
-		}
-
-		strings.write_string(&s.buf, token)
-
-		// chunk-data is followed by CRLF, so the next line must be empty.
-		on_scan_empty_line :: proc(s: rawptr, token: string, err: bufio.Scanner_Error) {
-			s := cast(^Chunked_State)s
-
-			if err != nil {
-				fail(s, .Bad_Read_Count if err == .Too_Long else err)
-				return
-			}
-			if len(token) != 0 {
-				log.info("chunk data was not followed by CRLF")
-				fail(s, .Bad_Read_Count)
-				return
-			}
-
-			scan_size_line(s)
-		}
-
-		s.req._scanner.max_token_size = MAX_CHUNK_LINE
-		s.req._scanner.split          = scan_lines
-		s.req._scanner.split_data     = nil
-		scanner_scan(s.req._scanner, s, on_scan_empty_line)
-	}
-
-	on_scan_trailer :: proc(s: rawptr, line: string, err: bufio.Scanner_Error) {
-		s := cast(^Chunked_State)s
-
-		if err != nil {
-			fail(s, .Bad_Read_Count if err == .Too_Long else err)
-			return
-		}
-
-		// Trailer section is done, success.
-		if len(line) == 0 {
-			s.req.trailers.readonly = true
-			s.req._body_ok = true
-			s.cb(s.user_data, strings.to_string(s.buf), nil)
-			return
-		}
-
-		if terr := _body_trailer_line(s.req, line, &s.trailer_bytes_left, &s.trailer_count); terr != nil {
-			fail(s, terr)
-			return
-		}
-
-		s.req._scanner.max_token_size = max(s.trailer_bytes_left, 1)
-		scanner_scan(s.req._scanner, s, on_scan_trailer)
+	Chunked_Phase :: enum u8 {
+		Size_Line,
+		Chunk_Data,
+		Chunk_End,
+		Trailers,
 	}
 
 	Chunked_State :: struct {
@@ -339,20 +372,162 @@ _body_chunked :: proc(req: ^Request, max_length: int, user_data: rawptr, cb: Bod
 		cb:                 Body_Callback,
 		trailer_bytes_left: int,
 		trailer_count:      int,
+		phase:              Chunked_Phase,
+		chunk_size:         int,
+		// The driver has another scanner step to run right away.
+		scan_needed:        bool,
+		// The body finished, with `err` nil for success.
+		complete:           bool,
+		err:                bufio.Scanner_Error,
+		driving:            bool,
 
 		buf:                strings.Builder,
 	}
 
+	fail :: proc(s: ^Chunked_State, err: bufio.Scanner_Error) {
+		s.req._body_ok = false
+		s.err = err
+		s.complete = true
+		s.scan_needed = false
+	}
+
+	configure :: proc(s: ^Chunked_State) {
+		scanner := s.req._scanner
+		switch s.phase {
+		case .Size_Line, .Chunk_End:
+			scanner.max_token_size = MAX_CHUNK_LINE
+			scanner.split          = scan_lines
+			scanner.split_data     = nil
+		case .Chunk_Data:
+			scanner.max_token_size = s.chunk_size
+			scanner.split          = scan_num_bytes
+			#assert(size_of(int) == size_of(uintptr))
+			scanner.split_data     = rawptr(uintptr(s.chunk_size))
+		case .Trailers:
+			scanner.max_token_size = max(s.trailer_bytes_left, 1)
+			scanner.split          = scan_lines
+			scanner.split_data     = nil
+		}
+	}
+
+	on_scan :: proc(st: rawptr, token: string, err: bufio.Scanner_Error) {
+		s := cast(^Chunked_State)st
+		context.temp_allocator = virtual.arena_allocator(&s.req._scanner.connection.temp_allocator)
+
+		switch s.phase {
+		case .Size_Line:
+			if err != nil {
+				fail(s, .Bad_Read_Count if err == .Too_Long else err)
+				break
+			}
+			size, ok := parse_chunk_size_line(token)
+			if !ok {
+				log.infof("Encountered an invalid chunk size when decoding a chunked body: %q", token)
+				fail(s, .Bad_Read_Count)
+				break
+			}
+			// Last chunk, start scanning trailer fields.
+			if size == 0 {
+				s.phase              = .Trailers
+				s.trailer_bytes_left = s.req._scanner.connection.server.opts.limit_headers
+				s.scan_needed        = true
+				break
+			}
+			if size > s.max_length - strings.builder_len(s.buf) {
+				fail(s, .Too_Long)
+				break
+			}
+			s.chunk_size  = size
+			s.phase       = .Chunk_Data
+			s.scan_needed = true
+
+		case .Chunk_Data:
+			if err != nil {
+				fail(s, err)
+				break
+			}
+			strings.write_string(&s.buf, token)
+			// chunk-data is followed by CRLF, so the next line must be empty.
+			s.phase       = .Chunk_End
+			s.scan_needed = true
+
+		case .Chunk_End:
+			if err != nil {
+				fail(s, .Bad_Read_Count if err == .Too_Long else err)
+				break
+			}
+			if len(token) != 0 {
+				log.info("chunk data was not followed by CRLF")
+				fail(s, .Bad_Read_Count)
+				break
+			}
+			s.phase       = .Size_Line
+			s.scan_needed = true
+
+		case .Trailers:
+			if err != nil {
+				fail(s, .Bad_Read_Count if err == .Too_Long else err)
+				break
+			}
+			// Trailer section is done, success.
+			if len(token) == 0 {
+				s.req.trailers.readonly = true
+				s.req._body_ok = true
+				s.complete = true
+				s.scan_needed = false
+				break
+			}
+			if terr := _body_trailer_line(s.req, token, &s.trailer_bytes_left, &s.trailer_count); terr != nil {
+				fail(s, terr)
+				break
+			}
+			s.scan_needed = true
+		}
+
+		if !s.driving {
+			chunked_drive(s)
+		}
+	}
+
+	chunked_drive :: proc(s: ^Chunked_State) {
+		if s.driving { return }
+		s.driving = true
+		for s.scan_needed && !s.complete {
+			configure(s)
+			s.scan_needed = false
+			scanner_scan(s.req._scanner, s, on_scan)
+		}
+		s.driving = false
+		if !s.complete { return }
+
+		err       := s.err
+		body      := strings.to_string(s.buf)
+		user_data := s.user_data
+		cb        := s.cb
+		conn      := s.req._scanner.connection
+		res       := &conn.loop.res
+		res._body_in_progress = false
+		if res._body_abandoned {
+			res._body_abandoned = false
+			if res._stream != nil {
+				response_stream_body_settled(res._stream)
+			}
+			return
+		}
+		// Do not touch `s` after `cb`: it may respond and free the connection arena.
+		cb(user_data, "" if err != nil else body, err)
+	}
+
 	s := new(Chunked_State, context.temp_allocator)
-
 	s.buf.buf.allocator = context.temp_allocator
-
 	s.req        = req
 	s.max_length = max_length
 	s.user_data  = user_data
 	s.cb         = cb
+	s.phase      = .Size_Line
+	s.scan_needed = true
 
-	scan_size_line(s)
+	chunked_drive(s)
 }
 
 // Adds a trailer field line of a chunked body to `req.trailers`, within the header limits.

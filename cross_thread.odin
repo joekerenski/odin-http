@@ -63,17 +63,23 @@ delivered: a connection that closed in the meantime drops it.
 */
 respond_from_any_thread :: proc(h: Response_Handle, status: Status, body: []byte = nil, content_type := "") -> bool {
 	allocator := runtime.heap_allocator()
+	payload := len(body) + len(content_type)
+	size := size_of(Response_Mail) + payload
+	if size > RESPONSE_MAILBOX_LIMIT { return false }
 
-	sync.guard(&response_mailboxes_mu)
-	mb := response_mailboxes[h.loop]
-	size := len(body) + len(content_type)
-	if mb == nil || mb.bytes + size > RESPONSE_MAILBOX_LIMIT { return false }
-
-	// One allocation for both, freed after delivery.
-	data, err := make([]byte, size, allocator)
+	// One allocation for both, cloned before taking the lock so slow copies don't block the
+	// event loop's mailbox drain.
+	data, err := make([]byte, payload, allocator)
 	if err != nil { return false }
 	copy(data, body)
 	copy(data[len(body):], content_type)
+
+	sync.guard(&response_mailboxes_mu)
+	mb := response_mailboxes[h.loop]
+	if mb == nil || mb.bytes + size > RESPONSE_MAILBOX_LIMIT {
+		delete(data, allocator)
+		return false
+	}
 
 	if mb.mail.allocator.procedure == nil { mb.mail.allocator = allocator }
 	if _, err = append(&mb.mail, Response_Mail{h.socket, h.id, status, data, len(body)}); err != nil {

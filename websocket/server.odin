@@ -80,7 +80,7 @@ upgrade :: proc(req: ^http.Request, res: ^http.Response, opts: Opts, callbacks: 
 			offer := http.trim_ows(raw_offer)
 			for ours in c._opts.subprotocols {
 				if offer == ours {
-					c.subprotocol = ours
+					c.subprotocol = strings.clone(ours, c._allocator)
 					break pick
 				}
 			}
@@ -137,6 +137,7 @@ on_hijacked :: proc(user: rawptr, h: http.Hijacked, buffered: []byte, ok: bool) 
 		c.state = .Closed
 		c._finalized = true
 		if c._cb.on_close != nil { c._cb.on_close(c, u16(Close_Code.Abnormal), "") }
+		conn_free_subprotocols(c)
 		conn_destroy_compression(c)
 		free(c, c._allocator)
 		return

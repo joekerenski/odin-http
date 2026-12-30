@@ -4,8 +4,10 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:io"
 import "core:log"
+import "core:mem/virtual"
 import "core:nbio"
 import "core:net"
+import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:sys/posix"
@@ -30,8 +32,8 @@ respond_plain :: proc(r: ^Response, text: string, status: Status = .OK, loc := #
 /*
 Sends the content of the file at the given path as the response.
 
-The file is streamed with the platform's zero-copy `sendfile` where available (emulated otherwise),
-nothing is buffered in memory. Single byte ranges (`Range: bytes=a-b`) are supported (206/416).
+The file is streamed in fixed-size chunks through a buffer (see `FILE_CHUNK`), nothing whole-file is
+buffered in memory. Single byte ranges (`Range: bytes=a-b`) are supported (206/416).
 
 The content type is taken from the path unless `content_type` is passed or a `Content-Type` header
 is already set on the response.
@@ -49,32 +51,44 @@ respond_file :: proc(r: ^Response, path: string, content_type: Maybe(Mime_Type) 
 		return
 	}
 
+	// `nbio.open_poly` keeps the path slice until the operation completes: don't let a
+	// caller-owned string (e.g. from a temporary buffer) dangle across the async I/O.
+	arena := virtual.arena_allocator(&r._conn.temp_allocator)
+	file_path := strings.clone(path, arena)
+
 	if !headers_has_unsafe(r.headers, "content-type") || content_type != nil {
-		mime := content_type.? or_else mime_from_extension(path)
+		mime := content_type.? or_else mime_from_extension(file_path)
 		headers_set_content_type(&r.headers, mime_to_content_type(mime))
 	}
 
-	nbio.open_poly(path, r, on_open)
+	nbio.open_poly(file_path, r, on_open)
 
 	on_open :: proc(op: ^nbio.Operation, r: ^Response) {
+		context.temp_allocator = virtual.arena_allocator(&r._conn.temp_allocator)
+
 		#partial switch op.open.err {
 		case nil:
 			nbio.stat_poly2(op.open.handle, op.open.path, r, on_stat)
 		case .Not_Found:
 			log.debugf("respond_file, open %q, no such file or directory", op.open.path)
+			headers_delete_unsafe(&r.headers, "content-type")
 			respond_with_status(r, .Not_Found)
 		case:
 			log.infof("respond_file, open %q error: %v", op.open.path, op.open.err)
+			headers_delete_unsafe(&r.headers, "content-type")
 			respond_with_status(r, .Not_Found)
 		}
 	}
 
 	on_stat :: proc(op: ^nbio.Operation, path: string, r: ^Response) {
+		context.temp_allocator = virtual.arena_allocator(&r._conn.temp_allocator)
+
 		if op.stat.err != nil || op.stat.type != .Regular {
 			if op.stat.err != nil {
 				log.warnf("respond_file, could not stat %q: %v", path, op.stat.err)
 			}
 			nbio.close(op.stat.handle)
+			headers_delete_unsafe(&r.headers, "content-type")
 			respond_with_status(r, .Not_Found)
 			return
 		}
@@ -104,21 +118,24 @@ respond_file :: proc(r: ^Response, path: string, content_type: Maybe(Mime_Type) 
 			}
 
 			// Conditional GET/HEAD (RFC 9110 13.1.2, 13.1.3): If-None-Match takes precedence over
-			// If-Modified-Since.
-			not_modified := false
-			if inm, has_inm := headers_get_unsafe(req.headers, "if-none-match"); has_inm {
-				not_modified = etag_matches(inm, etag, weak = true)
-			} else if ims, has_ims := headers_get_unsafe(req.headers, "if-modified-since"); has_ims {
-				if ims_time, ok := date_parse(ims); ok && mtime_sec <= time.to_unix_seconds(ims_time) {
-					not_modified = true
+			// If-Modified-Since, and only GET/HEAD get a 304.
+			rline := req.line.?
+			if req.is_head || rline.method == .Get {
+				not_modified := false
+				if inm, has_inm := headers_get_unsafe(req.headers, "if-none-match"); has_inm {
+					not_modified = etag_matches(inm, etag, weak = true)
+				} else if ims, has_ims := headers_get_unsafe(req.headers, "if-modified-since"); has_ims {
+					if ims_time, ok := date_parse(ims); ok && mtime_sec <= time.to_unix_seconds(ims_time) {
+						not_modified = true
+					}
 				}
-			}
-			if not_modified {
-				nbio.close(op.stat.handle)
-				headers_delete_unsafe(&r.headers, "content-type")
-				headers_delete_unsafe(&r.headers, "accept-ranges")
-				respond_with_status(r, .Not_Modified)
-				return
+				if not_modified {
+					nbio.close(op.stat.handle)
+					headers_delete_unsafe(&r.headers, "content-type")
+					headers_delete_unsafe(&r.headers, "accept-ranges")
+					respond_with_status(r, .Not_Modified)
+					return
+				}
 			}
 		}
 
@@ -188,7 +205,8 @@ request: The request path (as received, percent-encoded).
 The part of the request path after `base` is percent-decoded and split into segments; a request is
 refused (404) if `base` doesn't match whole path segments, or if any decoded segment is "..",
 contains a NUL/control character, or a backslash. So the served file is always inside `target`.
-Symbolic links inside `target` are followed.
+Symbolic links inside `target` are followed only while their target stays inside `target`'s real
+path; a symlink escaping it is refused.
 
 A request for a directory serves its "index.html".
 
@@ -241,7 +259,30 @@ dir_resolve :: proc(base, target, request: string, allocator := context.temp_all
 
 	joined, err := filepath.join(segments[:], allocator)
 	if err != nil { return }
+	if !dir_path_confined(target, joined, allocator) { return "", false }
 	return joined, true
+}
+
+// Reports whether `path` resolves (following symlinks) inside `target`'s real path. When target or
+// path doesn't exist, there is nothing that can be served from it: allow the lexical path through
+// and let the file open fail with 404.
+@(private="file")
+dir_path_confined :: proc(target, path: string, allocator := context.temp_allocator) -> bool {
+	target_real, target_err := os.get_absolute_path(target, allocator)
+	if target_err != nil { return true }
+	defer delete(target_real, allocator)
+
+	path_real, path_err := os.get_absolute_path(path, allocator)
+	if path_err != nil { return true }
+	defer delete(path_real, allocator)
+
+	if path_real == target_real { return true }
+	if !strings.has_prefix(path_real, target_real) { return false }
+	if len(target_real) == 0 { return true }
+	last := target_real[len(target_real) - 1]
+	if last == '/' || last == '\\' { return true }
+	sep := path_real[len(target_real)]
+	return sep == '/' || sep == '\\'
 }
 
 // Sets the response to one that returns the JSON representation of the given value.

@@ -41,6 +41,12 @@ Response :: struct {
 	_compress_gzip:     bool,
 	_compress_level:    u8,
 	_compress_min_size: int,
+	// Non-nil while this response is being sent incrementally by `response_stream`.
+	_stream:            ^Response_Stream,
+	// A `body()` read is in flight (or waiting for 100-continue), and whether it was superseded by
+	// `response_stream` so its callback must not run and the response must wait for it.
+	_body_in_progress:  bool,
+	_body_abandoned:    bool,
 }
 
 @(private)
@@ -118,6 +124,39 @@ response_status :: proc(r: ^Response, status: Status) {
 		}
 
 		copy(r._buf.buf[OFFSET:OFFSET + 4], status_int_str)
+
+		if response_status_bodyless(status) {
+			headers_delete_unsafe(&r.headers, "content-length")
+			_response_remove_heading_header(r, "content-length")
+		}
+	}
+}
+
+// Removes a header line (already written) from the heading buffer, shifting the rest left.
+@(private)
+_response_remove_heading_header :: proc(r: ^Response, name: string) {
+	buf := r._buf.buf[:]
+	total := bytes.buffer_length(&r._buf)
+	heading_end := r._heading_len
+	if heading_end <= 0 || heading_end > total { return }
+
+	pos := 0
+	if nl := bytes.index_byte(buf[:heading_end], '\n'); nl >= 0 { pos = nl + 1 }
+	for pos < heading_end {
+		rel_end := bytes.index_byte(buf[pos:heading_end], '\n')
+		if rel_end < 0 { break }
+		line_end := pos + rel_end + 1
+		colon := bytes.index_byte(buf[pos:line_end], ':')
+		if colon > 0 && string(buf[pos:pos + colon]) == name {
+			removed := line_end - pos
+			copy(buf[pos:], buf[line_end:total])
+			resize(&r._buf.buf, total - removed)
+			total       -= removed
+			heading_end -= removed
+			r._heading_len = heading_end
+			continue
+		}
+		pos = line_end
 	}
 }
 
@@ -146,6 +185,7 @@ NOTE: You need to call io.close (or io.destroy, which closes) to end the body an
 */
 response_writer_init :: proc(rw: ^Response_Writer, r: ^Response, buffer: []byte) -> io.Writer {
 	r._is_chunked_writer = true
+	headers_delete_unsafe(&r.headers, "content-length")
 	headers_set_unsafe(&r.headers, "transfer-encoding", "chunked")
 	_response_write_heading(r, -1)
 
@@ -276,8 +316,8 @@ _response_write_heading :: proc(r: ^Response, content_length: int) {
 	ws(b, status_int_str)
 	ws(b, "\r\n")
 
-	// Per RFC 9910 6.6.1 a Date header must be added in 2xx, 3xx, 4xx responses.
-	if r.status >= .OK && r.status <= .Internal_Server_Error && !headers_has_unsafe(r.headers, "date") {
+	// RFC 9110 6.6.1: a Date header should be sent with 2xx and larger responses.
+	if r.status >= .OK && !headers_has_unsafe(r.headers, "date") {
 		ws(b, "date: ")
 		ws(b, server_date(conn.server))
 		ws(b, "\r\n")
@@ -292,6 +332,7 @@ _response_write_heading :: proc(r: ^Response, content_length: int) {
 	if (
 		content_length > -1                              &&
 		!headers_has_unsafe(r.headers, "content-length") &&
+		!headers_has_unsafe(r.headers, "transfer-encoding") &&
 		response_needs_content_length(r, conn) \
 	) {
 		if content_length == 0 {
@@ -317,6 +358,9 @@ _response_write_heading :: proc(r: ^Response, content_length: int) {
 		// it inject headers or split the response. Such a header is dropped, not "escaped".
 		if !is_token(header) || !is_field_value(value) {
 			log.warnf("dropping invalid response header %q (value %q)", header, value)
+			continue
+		}
+		if header == "content-length" && !response_needs_content_length(r, conn) {
 			continue
 		}
 		ws(b, header)
@@ -426,12 +470,15 @@ response_send_got_body :: proc(r: ^Response, will_close: bool) {
 
 	// RFC 9110 9.3.2: The server SHOULD send the same header fields in response to a HEAD request
 	// as it would have sent if the request method had been GET, but MUST NOT send content.
-	if conn.loop.req.is_head {
+	// 1xx, 204 and 304 responses also never carry a body (RFC 9110 6.4.1); leaving bytes in the
+	// buffer would corrupt the next response on a persistent connection.
+	bodyless := conn.loop.req.is_head || response_status_bodyless(r.status)
+	if bodyless {
 		buf = buf[:r._heading_len]
 	}
 
 	if file, has_file := r._file.?; has_file {
-		if conn.loop.req.is_head {
+		if bodyless {
 			nbio.close(file.handle)
 			r._file = nil
 		} else {
@@ -550,6 +597,12 @@ clean_request_loop :: proc(conn: ^Connection, close: Maybe(bool) = nil) {
 		if !connection_set_state(conn, .Idle) { return }
 		conn_handle_req(conn, context.temp_allocator)
 	}
+}
+
+// Statuses whose responses never include a body (RFC 9110 6.4.1).
+@(private="package")
+response_status_bodyless :: proc(status: Status) -> bool {
+	return status_is_informational(status) || status == .No_Content || status == .Not_Modified
 }
 
 // A server MUST NOT send a Content-Length header field in any response

@@ -4,6 +4,7 @@ import "base:runtime"
 
 import "core:log"
 import "core:net"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:text/match"
@@ -99,6 +100,11 @@ query_get :: proc(url: URL, key: string) -> (val: string, ok: bool) #optional_ok
 
 query_get_percent_decoded :: proc(url: URL, key: string, allocator := context.temp_allocator) -> (val: string, ok: bool) {
 	str := query_get(url, key) or_return
+	// Form-urlencoded queries use '+' for a space; '%2B' still decodes to a literal '+'.
+	if strings.index_byte(str, '+') >= 0 {
+		replaced, _ := strings.replace_all(str, "+", " ", context.temp_allocator)
+		str = replaced
+	}
 	return net.percent_decode(str, allocator)
 }
 
@@ -173,27 +179,29 @@ router_init :: proc(router: ^Router, allocator := context.allocator) {
 }
 
 router_destroy :: proc(router: ^Router) {
-	context.allocator = router.allocator
+	allocator := router.allocator
 
-	route_destroy :: proc(route: Route) {
-		delete(route.pattern)
-		delete(route.segments)
-		delete(route.names)
+	route_destroy :: proc(route: Route, allocator: runtime.Allocator) {
+		delete(route.pattern, allocator)
+		delete(route.segments, allocator)
+		delete(route.names, allocator)
 	}
 
 	for route in router.all {
-		route_destroy(route)
+		route_destroy(route, allocator)
 	}
 	delete(router.all)
+	router.all = nil
 
 	for _, routes in router.routes {
 		for route in routes {
-			route_destroy(route)
+			route_destroy(route, allocator)
 		}
 		delete(routes)
 	}
 
 	delete(router.routes)
+	router.routes = nil
 }
 
 // Returns a handler that matches against the given routes.
@@ -216,16 +224,30 @@ router_handler :: proc(router: ^Router) -> Handler {
 			return
 		}
 
-		allowed: [len(Method)]string
-		n_allowed := 0
-		for method, routes in router.routes {
+		allowed_method: [len(Method)]bool
+		for method in Method {
 			if method == rline.method { continue }
+			routes, has := router.routes[method]
+			if !has { continue }
 			for &route in routes {
 				if _, ok := route_match(router, &route, req.url.path, nil); ok {
-					allowed[n_allowed] = method_string(method)
-					n_allowed += 1
+					allowed_method[method] = true
 					break
 				}
+			}
+		}
+		// GET implies HEAD (standard HTTP semantics and `Server_Opts.redirect_head_to_get`).
+		if allowed_method[Method.Get] {
+			allowed_method[Method.Head] = true
+		}
+		allowed_method[rline.method] = false
+
+		allowed: [len(Method)]string
+		n_allowed := 0
+		for method in Method {
+			if allowed_method[method] {
+				allowed[n_allowed] = method_string(method)
+				n_allowed += 1
 			}
 		}
 		if n_allowed > 0 {
@@ -314,6 +336,7 @@ route_make_segments :: proc(router: ^Router, pattern: string, handler: Handler, 
 	route.segments = strings.split(route.pattern, "/", router.allocator)
 
 	names := make([dynamic]string, router.allocator)
+	defer delete(names)
 	for seg, i in route.segments {
 		if len(seg) == 0 { continue }
 		switch seg[0] {
@@ -326,7 +349,9 @@ route_make_segments :: proc(router: ^Router, pattern: string, handler: Handler, 
 			append(&names, seg[1:])
 		}
 	}
-	route.names = names[:]
+	// Store an exact-sized slice; a slice of a dynamic array would have a larger capacity than
+	// length, which doesn't match the allocation on strict allocators.
+	route.names = slice.clone(names[:], router.allocator)
 	return route
 }
 

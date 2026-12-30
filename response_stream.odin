@@ -23,7 +23,7 @@ Response_Stream_Error :: enum u8 {
 
 Response_Stream_Opts :: struct {
 	// Maximum unsent bytes buffered in `out` before `response_stream_write` returns `.Queue_Full`.
-	// A single write when the queue is empty is always accepted. Defaults to 256 KiB.
+	// Defaults to 256 KiB.
 	max_buffer:  int,
 	user_data:   rawptr,
 	// Called on the connection's thread when queued writes have flushed and the queue is empty.
@@ -64,6 +64,10 @@ Response_Stream :: struct {
 
 	_chunked:          bool,
 	_is_head:          bool,
+	_bodyless:         bool,
+	// A request body stream that was abandoned is still reading/discarding, or a 100-continue
+	// write is still in flight: the response can't be finished (and the connection cleaned up) yet.
+	_body_pending:     bool,
 	_close_after:      bool,
 	_sending:          bool,
 	_ended:            bool,
@@ -94,9 +98,43 @@ response_stream :: proc(
 	res.status = status
 
 	line := req.line.(Requestline)
-	chunked := line.version.major == 1 && line.version.minor >= 1
+	http11 := line.version.major == 1 && line.version.minor >= 1
+	bodyless := req.is_head || response_status_bodyless(status)
+	chunked := http11 && !bodyless
+
+	s := new(Response_Stream, context.temp_allocator)
+	s^ = {
+		_conn        = conn,
+		_max_buffer  = opts.max_buffer if opts.max_buffer > 0 else DEFAULT_RESPONSE_STREAM_BUFFER,
+		_user_data   = opts.user_data,
+		_on_drain    = opts.on_drain,
+		_on_error    = opts.on_error,
+		_on_shutdown = opts.on_shutdown,
+		_chunked     = chunked,
+		_is_head     = req.is_head,
+		_bodyless    = bodyless,
+	}
+	s._out.allocator      = conn.server.conn_allocator
+	s._inflight.allocator = conn.server.conn_allocator
+
+	// Abandon an active request body stream before starting the response; its read or discard can
+	// finish asynchronously, and the response waits for that before cleaning up the connection.
+	res._stream = s
+	conn.response_stream = s
+	if st := req._stream; st != nil && !st.finished {
+		s._body_pending = true
+		if !body_stream_abandon(st, res) {
+			s._body_pending = false
+		}
+	} else if res._body_in_progress {
+		// A `body()` scan is in flight: let it finish (discarding the body) before cleaning up, and
+		// don't let its callback run after the response started streaming.
+		s._body_pending = true
+		res._body_abandoned = true
+	}
+
 	close_after := response_must_close(req, res)
-	if !chunked {
+	if !http11 {
 		close_after = true
 		headers_set_close(&res.headers)
 	}
@@ -109,33 +147,28 @@ response_stream :: proc(
 		close_after = true
 		headers_set_close(&res.headers)
 	}
+	if s._close_after { close_after = true }
 
 	if close_after {
 		connection_set_state(conn, .Will_Close)
 		headers_set_close(&res.headers)
 	}
+	s._close_after = close_after
 
-	if chunked && !headers_has_unsafe(res.headers, "transfer-encoding") {
-		headers_set_unsafe(&res.headers, "transfer-encoding", "chunked")
+	if response_status_bodyless(status) {
+		headers_delete_unsafe(&res.headers, "content-length")
+	}
+	if bodyless {
+		// Bodyless responses (1xx, 204, 304) and HEAD never carry a chunked body.
+		headers_delete_unsafe(&res.headers, "transfer-encoding")
+	} else if chunked {
+		headers_delete_unsafe(&res.headers, "content-length")
+		if !headers_has_unsafe(res.headers, "transfer-encoding") {
+			headers_set_unsafe(&res.headers, "transfer-encoding", "chunked")
+		}
 	}
 
 	_response_write_heading(res, -1)
-
-	s := new(Response_Stream, context.temp_allocator)
-	s^ = {
-		_conn        = conn,
-		_max_buffer  = opts.max_buffer if opts.max_buffer > 0 else DEFAULT_RESPONSE_STREAM_BUFFER,
-		_user_data   = opts.user_data,
-		_on_drain    = opts.on_drain,
-		_on_error    = opts.on_error,
-		_on_shutdown = opts.on_shutdown,
-		_chunked     = chunked,
-		_is_head     = req.is_head,
-		_close_after = close_after,
-	}
-	s._out.allocator      = conn.server.conn_allocator
-	s._inflight.allocator = conn.server.conn_allocator
-	conn.response_stream  = s
 
 	append(&s._out, ..res._buf.buf[:res._heading_len])
 	response_stream_flush(s)
@@ -147,10 +180,10 @@ response_stream_write :: proc(s: ^Response_Stream, data: []byte, loc := #caller_
 	assert_has_td(loc)
 	if s == nil || s._ended { return .Closed }
 	if s._failed { return .Failed }
-	if len(data) == 0 || s._is_head { return .None }
+	if len(data) == 0 || s._bodyless { return .None }
 
 	overhead := 22 if s._chunked else 0
-	if len(s._out) > 0 && len(s._out) + len(data) + overhead > s._max_buffer {
+	if len(s._out) + len(data) + overhead > s._max_buffer {
 		return .Queue_Full
 	}
 
@@ -181,7 +214,7 @@ response_stream_end :: proc(s: ^Response_Stream, loc := #caller_location) {
 	if s == nil || s._ended { return }
 	s._ended = true
 
-	if !s._failed && s._chunked && !s._is_head {
+	if !s._failed && s._chunked && !s._bodyless {
 		append(&s._out, '0', '\r', '\n', '\r', '\n')
 	}
 
@@ -189,7 +222,7 @@ response_stream_end :: proc(s: ^Response_Stream, loc := #caller_location) {
 		if !s._failed && len(s._out) > 0 {
 			response_stream_flush(s)
 		} else {
-			response_stream_finish(s)
+			response_stream_maybe_finish(s)
 		}
 	}
 }
@@ -218,6 +251,9 @@ sse_start :: proc(res: ^Response, opts := Response_Stream_Opts{}, loc := #caller
 	if !headers_has_unsafe(res.headers, "cache-control") {
 		headers_set_unsafe(&res.headers, "cache-control", "no-cache")
 	}
+	if !headers_has_unsafe(res.headers, "x-accel-buffering") {
+		headers_set_unsafe(&res.headers, "x-accel-buffering", "no")
+	}
 	return response_stream(res, .OK, opts, loc)
 }
 
@@ -229,7 +265,7 @@ sse_send :: proc(s: ^Response_Stream, ev: SSE_Event, loc := #caller_location) ->
 	if s == nil || s._ended { return .Closed }
 	if s._failed { return .Failed }
 	if !sse_field_valid(ev.event) || !sse_field_valid(ev.id) { return .Invalid_Event }
-	if s._is_head { return .None }
+	if s._bodyless { return .None }
 
 	retry_buf: [24]byte
 	retry_str: string
@@ -251,7 +287,7 @@ sse_send :: proc(s: ^Response_Stream, ev: SSE_Event, loc := #caller_location) ->
 	}
 
 	overhead := 22 if s._chunked else 0
-	if len(s._out) > 0 && len(s._out) + payload_len + overhead > s._max_buffer {
+	if len(s._out) + payload_len + overhead > s._max_buffer {
 		return .Queue_Full
 	}
 
@@ -295,11 +331,11 @@ sse_comment :: proc(s: ^Response_Stream, text := "", loc := #caller_location) ->
 	if s == nil || s._ended { return .Closed }
 	if s._failed { return .Failed }
 	if !sse_field_valid(text) { return .Invalid_Event }
-	if s._is_head { return .None }
+	if s._bodyless { return .None }
 
 	payload_len := len(": ") + len(text) + 2
 	overhead := 22 if s._chunked else 0
-	if len(s._out) > 0 && len(s._out) + payload_len + overhead > s._max_buffer {
+	if len(s._out) + payload_len + overhead > s._max_buffer {
 		return .Queue_Full
 	}
 
@@ -356,8 +392,10 @@ sse_next_line :: proc(s: string) -> (line, rest: string, more: bool) {
 @(private="file")
 response_stream_flush :: proc(s: ^Response_Stream) {
 	if s._sending || s._failed { return }
+	// A 100-continue write may be in flight; the callback that completes it resumes the stream.
+	if s._conn.send_done != nil { return }
 	if len(s._out) == 0 {
-		if s._ended { response_stream_finish(s) }
+		if s._ended { response_stream_maybe_finish(s) }
 		return
 	}
 
@@ -365,6 +403,27 @@ response_stream_flush :: proc(s: ^Response_Stream) {
 	clear(&s._out)
 	s._sending = true
 	connection_send(s._conn, s._inflight[:], response_stream_on_sent)
+}
+
+@(private="file")
+response_stream_maybe_finish :: proc(s: ^Response_Stream) {
+	if s._sending || s._body_pending || !s._ended { return }
+	if !s._failed && len(s._out) > 0 { return }
+	response_stream_finish(s)
+}
+
+@(private="file")
+response_stream_kick :: proc(s: ^Response_Stream) {
+	if s._sending { return }
+	if s._failed {
+		response_stream_maybe_finish(s)
+		return
+	}
+	if len(s._out) > 0 {
+		response_stream_flush(s)
+		return
+	}
+	response_stream_maybe_finish(s)
 }
 
 @(private="file")
@@ -380,7 +439,7 @@ response_stream_on_sent :: proc(conn: ^Connection, ok: bool) {
 		clear(&s._out)
 		connection_set_state(conn, .Will_Close)
 		if s._ended {
-			response_stream_finish(s)
+			response_stream_maybe_finish(s)
 			return
 		}
 		if s._on_error != nil && !s._error_notified {
@@ -396,7 +455,7 @@ response_stream_on_sent :: proc(conn: ^Connection, ok: bool) {
 	}
 
 	if s._ended {
-		response_stream_finish(s)
+		response_stream_maybe_finish(s)
 		return
 	}
 
@@ -412,7 +471,29 @@ response_stream_finish :: proc(s: ^Response_Stream) {
 	delete(s._out)
 	delete(s._inflight)
 	conn.response_stream = nil
+	if conn.loop.res._stream == s { conn.loop.res._stream = nil }
 	on_response_sent(conn, ok)
+}
+
+// Called when an abandoned request body stream finished reading/discarding.
+@(private)
+response_stream_body_settled :: proc(s: ^Response_Stream) {
+	if s == nil { return }
+	s._body_pending = false
+	conn := s._conn
+	if body_ok, got_body := conn.loop.req._body_ok.?; got_body && !body_ok {
+		s._close_after = true
+		connection_set_state(conn, .Will_Close)
+	}
+	response_stream_kick(s)
+}
+
+// Called after an interim 100 Continue write completes; it was holding the connection's send slot.
+@(private)
+response_stream_continue_sent :: proc(c: ^Connection) {
+	s := c.loop.res._stream
+	if s == nil { return }
+	response_stream_kick(s)
 }
 
 // Shutdown handling for active response streams, see `_server_thread_shutdown`.

@@ -67,8 +67,6 @@ parse_url :: proc(url: string, allocator := context.temp_allocator) -> (t: Targe
 		if !is_reg_name(host) { return {}, .Invalid_URL }
 		if _, ok := net.parse_ip4_address(host); ok { t.is_ip = true }
 	}
-	t.host = strings.clone(host, allocator)
-
 	default_port := 443 if t.tls else 80
 	t.port = default_port
 	if has_port {
@@ -76,6 +74,7 @@ parse_url :: proc(url: string, allocator := context.temp_allocator) -> (t: Targe
 		if !ok || p < 1 || p > 65535 { return {}, .Invalid_URL }
 		t.port = p
 	}
+	t.host = strings.clone(host, allocator)
 
 	hb := strings.builder_make(allocator)
 	if t.is_ip && strings.contains_rune(host, ':') {
@@ -175,7 +174,8 @@ resolve_url :: proc(base: Target, location: string, allocator := context.temp_al
 
 	// Scheme-relative: "//host/path".
 	if strings.has_prefix(loc, "//") {
-		full := strings.concatenate({scheme, ":", loc}, context.temp_allocator)
+		full := strings.concatenate({scheme, ":", loc}, allocator)
+		defer delete(full, allocator)
 		return parse_url(full, allocator)
 	}
 
@@ -192,7 +192,8 @@ resolve_url :: proc(base: Target, location: string, allocator := context.temp_al
 
 	// Fragment-only reference keeps base target intact.
 	if loc == "" {
-		full := target_url(base, context.temp_allocator)
+		full := target_url(base, allocator)
+		defer delete(full, allocator)
 		return parse_url(full, allocator)
 	}
 
@@ -202,20 +203,26 @@ resolve_url :: proc(base: Target, location: string, allocator := context.temp_al
 	}
 
 	resolved_path: string
+	resolved_owned := false
 	if ref_path == "" {
 		resolved_path = base_path
 	} else if ref_path[0] == '/' {
-		resolved_path = remove_dot_segments(ref_path, context.temp_allocator)
+		resolved_path = remove_dot_segments(ref_path, allocator)
+		resolved_owned = true
 	} else {
 		dir := "/"
 		if slash := strings.last_index_byte(base_path, '/'); slash >= 0 {
 			dir = base_path[:slash + 1]
 		}
-		merged := strings.concatenate({dir, ref_path}, context.temp_allocator)
-		resolved_path = remove_dot_segments(merged, context.temp_allocator)
+		merged := strings.concatenate({dir, ref_path}, allocator)
+		resolved_path = remove_dot_segments(merged, allocator)
+		delete(merged, allocator)
+		resolved_owned = true
 	}
+	defer if resolved_owned { delete(resolved_path, allocator) }
 
-	full := strings.concatenate({scheme, "://", base.host_header, resolved_path, ref_query}, context.temp_allocator)
+	full := strings.concatenate({scheme, "://", base.host_header, resolved_path, ref_query}, allocator)
+	defer delete(full, allocator)
 	return parse_url(full, allocator)
 }
 
@@ -234,34 +241,44 @@ has_scheme :: proc(s: string) -> bool {
 	return false
 }
 
-// RFC 3986 5.2.4 dot-segment normalization on a rooted path.
+// RFC 3986 5.2.4 dot-segment normalization, preserving empty path segments (e.g. "/a//b").
 @(private="file")
 remove_dot_segments :: proc(path: string, allocator := context.temp_allocator) -> string {
-	trailing_slash := len(path) > 0 && path[len(path) - 1] == '/'
 	segs := make([dynamic]string, 0, 8, allocator)
+	defer delete(segs)
 	rest := path
-	for seg in strings.split_iterator(&rest, "/") {
-		switch seg {
-		case "", ".":
-			continue
-		case "..":
+	for len(rest) > 0 {
+		switch {
+		case strings.has_prefix(rest, "../"):
+			rest = rest[3:]
+		case strings.has_prefix(rest, "./"):
+			rest = rest[2:]
+		case strings.has_prefix(rest, "/./"):
+			rest = rest[2:]
+		case rest == "/.":
+			rest = "/"
+		case strings.has_prefix(rest, "/../"):
+			rest = rest[3:]
 			if len(segs) > 0 { pop(&segs) }
-			trailing_slash = true
+		case rest == "/..":
+			rest = "/"
+			if len(segs) > 0 { pop(&segs) }
+		case rest == "." || rest == "..":
+			rest = ""
 		case:
-			append(&segs, seg)
-			trailing_slash = false
+			start := 1 if rest[0] == '/' else 0
+			end := len(rest)
+			if slash := strings.index_byte(rest[start:], '/'); slash >= 0 {
+				end = start + slash
+			}
+			append(&segs, rest[:end])
+			rest = rest[end:]
 		}
 	}
-	// Preserve an explicit trailing slash (e.g. "/a/b/" or "/a/.").
-	if len(path) > 0 && (path[len(path) - 1] == '/' || strings.has_suffix(path, "/.") || strings.has_suffix(path, "/..")) {
-		trailing_slash = true
-	}
-	if len(segs) == 0 { return "/" }
+	if len(segs) == 0 { return strings.clone("/", allocator) }
 	sb := strings.builder_make(0, len(path) + 2, allocator)
 	for seg in segs {
-		strings.write_byte(&sb, '/')
 		strings.write_string(&sb, seg)
 	}
-	if trailing_slash { strings.write_byte(&sb, '/') }
 	return strings.to_string(sb)
 }

@@ -4,6 +4,7 @@ import "base:runtime"
 
 import "core:fmt"
 import "core:net"
+import "core:strings"
 import "core:sync"
 import "core:time"
 
@@ -79,7 +80,12 @@ pool_close_all :: proc() {
 
 @(private)
 origin_key :: proc(t: Target, ca_file: string, allocator := context.temp_allocator) -> string {
-	return fmt.aprintf("%s|%s|%i|%s", "https" if t.tls else "http", t.host, t.port, ca_file, allocator = allocator)
+	host := strings.to_lower(t.host, context.temp_allocator)
+	defer delete(host, context.temp_allocator)
+	if t.tls {
+		return fmt.aprintf("https|%s|%i|%s", host, t.port, ca_file, allocator = allocator)
+	}
+	return fmt.aprintf("http|%s|%i", host, t.port, allocator = allocator)
 }
 
 // An idle connection to the origin that still looks usable, the most recently used first.
