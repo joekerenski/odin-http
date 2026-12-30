@@ -15,15 +15,16 @@ import "core:log"
 import "core:strings"
 
 import http ".."
+import server "../server"
 
 @(private)
 GUID :: "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 // Accepts every Origin, for `Opts.check_origin` (only for APIs that don't rely on cookies/ambient auth).
-allow_any_origin :: proc(_: ^http.Request, _: string) -> bool { return true }
+allow_any_origin :: proc(_: ^server.Request, _: string) -> bool { return true }
 
 // The default origin check: the Origin's host[:port] must equal the Host header.
-same_origin :: proc(req: ^http.Request, origin: string) -> bool {
+same_origin :: proc(req: ^server.Request, origin: string) -> bool {
 	host := http.headers_get(req.headers, "host") or_return
 	i := strings.index(origin, "://")
 	if i < 0 { return false }
@@ -36,17 +37,16 @@ takes over the connection. Otherwise an error response (400, 403 or 426) is sent
 
 Returns whether the upgrade was started. `on_close` is called in every case where `true` is returned.
 */
-upgrade :: proc(req: ^http.Request, res: ^http.Response, opts: Opts, callbacks: Callbacks, allocator := context.allocator) -> bool {
-	fail :: proc(res: ^http.Response, status: http.Status, why: string) -> bool {
+upgrade :: proc(req: ^server.Request, res: ^server.Response, opts: Opts, callbacks: Callbacks, allocator := context.allocator) -> bool {
+	fail :: proc(res: ^server.Response, status: http.Status, why: string) -> bool {
 		log.infof("websocket handshake rejected: %s", why)
 		http.headers_set_close(&res.headers)
-		http.respond(res, status)
+		server.respond(res, status)
 		return false
 	}
 
-	rline := req.line.(http.Requestline)
-	if rline.method != .Get || req.is_head { return fail(res, .Method_Not_Allowed, "not a GET") }
-	if rline.version != {1, 1} { return fail(res, .Bad_Request, "not HTTP/1.1") }
+	if req.method != .Get || req.is_head { return fail(res, .Method_Not_Allowed, "not a GET") }
+	if req.version != {1, 1} { return fail(res, .Bad_Request, "not HTTP/1.1") }
 
 	upgrade_hdr, _ := http.headers_get(req.headers, "upgrade")
 	connection, _  := http.headers_get(req.headers, "connection")
@@ -80,7 +80,7 @@ upgrade :: proc(req: ^http.Request, res: ^http.Response, opts: Opts, callbacks: 
 			offer := http.trim_ows(raw_offer)
 			for ours in c._opts.subprotocols {
 				if offer == ours {
-					c.subprotocol = ours
+					c.subprotocol = strings.clone(ours, c._allocator)
 					break pick
 				}
 			}
@@ -114,7 +114,7 @@ upgrade :: proc(req: ^http.Request, res: ^http.Response, opts: Opts, callbacks: 
 		http.headers_set(&res.headers, "sec-websocket-extensions", extensions_response)
 	}
 
-	http.response_hijack(res, c, on_hijacked, on_server_shutdown)
+	server.response_hijack(res, c, on_hijacked, on_server_shutdown)
 	return true
 }
 
@@ -131,12 +131,13 @@ accept_key :: proc(key: string, allocator := context.allocator) -> string {
 }
 
 @(private)
-on_hijacked :: proc(user: rawptr, h: http.Hijacked, buffered: []byte, ok: bool) {
+on_hijacked :: proc(user: rawptr, h: server.Hijacked, buffered: []byte, ok: bool) {
 	c := (^Conn)(user)
 	if !ok {
 		c.state = .Closed
 		c._finalized = true
 		if c._cb.on_close != nil { c._cb.on_close(c, u16(Close_Code.Abnormal), "") }
+		conn_free_subprotocols(c)
 		conn_destroy_compression(c)
 		free(c, c._allocator)
 		return
@@ -144,15 +145,15 @@ on_hijacked :: proc(user: rawptr, h: http.Hijacked, buffered: []byte, ok: bool) 
 
 	c._h = h
 	c._socket = h.socket
-	c._temp = http.hijacked_temp_allocator(h)
+	c._temp = server.hijacked_temp_allocator(h)
 	// An HTTPS server hands its TLS session over: reads and writes go through it from now on.
 	if h.tls.session != nil { tls_adopt(c, h.tls.session) }
 	c._release = proc(c: ^Conn) {
 		tls_destroy(c)
-		http.hijacked_close(c._h)
+		server.hijacked_close(c._h)
 	}
 	if c._write_timeout == 0 {
-		c._write_timeout = http.hijacked_server_opts(h).write_timeout
+		c._write_timeout = server.hijacked_server_opts(h).write_timeout
 	}
 	conn_open(c, buffered)
 }

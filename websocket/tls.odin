@@ -35,9 +35,13 @@ Tls :: struct {
 	// Ciphertext waiting to be written, and the part being written.
 	out:      [dynamic]byte,
 	sending:  [dynamic]byte,
+	// Reusable buffer to coalesce several small plaintext frames into one TLS record/write.
+	scratch:  [dynamic]byte,
 	// An nbio operation is in flight; the connection can't be freed until it completes.
 	reading:  bool,
 	writing:  bool,
+	// Graceful TLS shutdown: close_notify queued, socket shutdown waits for it to flush.
+	closing:  bool,
 	// Sticky: once the transport failed, everything fails.
 	failed:   IO_Error,
 
@@ -50,6 +54,7 @@ Tls :: struct {
 	send_done:    Send_Done,
 	send_plain:   int,
 	send_mark:    int,
+	sending_pos:  int,
 	queued_total: int,
 	written_total: int,
 }
@@ -141,6 +146,7 @@ tls_adopt :: proc(c: ^Conn, session: http.TLS_Session) {
 	t.cin = make([]byte, TLS_READ_SIZE, c._allocator)
 	t.out.allocator = c._allocator
 	t.sending.allocator = c._allocator
+	t.scratch.allocator = c._allocator
 	c._tls = t
 }
 
@@ -153,6 +159,7 @@ tls_destroy :: proc(c: ^Conn) {
 	delete(t.cin, c._allocator)
 	delete(t.out)
 	delete(t.sending)
+	delete(t.scratch)
 	free(t, c._allocator)
 	c._tls = nil
 }
@@ -298,6 +305,10 @@ tls_on_cipher_recv :: proc(op: ^nbio.Operation, c: ^Conn) {
 
 	err := io_error(op.recv.err)
 	if err == .None && op.recv.received == 0 { err = .Closed }
+	if err == .Closed {
+		// A raw TCP EOF is a truncation, not a clean TLS close_notify (which comes from the engine).
+		err = .Failed
+	}
 	if err != .None {
 		if t.failed == .None { t.failed = err }
 		if done := t.recv_done; done != nil {
@@ -312,25 +323,107 @@ tls_on_cipher_recv :: proc(op: ^nbio.Operation, c: ^Conn) {
 }
 
 @(private)
+TLS_BUF_SHRINK :: 64 * 1024
+
+@(private)
+shrink_tls_buf :: proc(buf: ^[dynamic]byte) {
+	if len(buf^) != 0 || cap(buf^) <= TLS_BUF_SHRINK { return }
+	allocator := buf.allocator
+	delete(buf^)
+	buf^ = {}
+	buf.allocator = allocator
+}
+
+@(private)
+tls_send_chunk :: proc(c: ^Conn) {
+	t := c._tls
+	timeout := c._tls_write_timeout if c._tls_write_timeout > 0 else nbio.NO_TIMEOUT
+	nbio.send_poly(c._socket, {t.sending[t.sending_pos:]}, c, tls_on_cipher_sent, all = false, timeout = timeout)
+}
+
+@(private)
+tls_finish_closing :: proc(c: ^Conn) {
+	t := c._tls
+	if t == nil || !t.closing { return }
+	t.closing = false
+	net.shutdown(c._socket, .Both)
+	maybe_finalize(c)
+}
+
+// A close that is stuck waiting for close_notify to flush: force the socket down.
+@(private)
+tls_force_shutdown :: proc(c: ^Conn) {
+	t := c._tls
+	if t == nil { return }
+	t.closing = false
+	net.shutdown(c._socket, .Both)
+	maybe_finalize(c)
+}
+
+// Queue a TLS close_notify and flush it before shutting the socket down. Returns true when the
+// shutdown is still pending (the send completion finishes it).
+@(private)
+tls_begin_shutdown :: proc(c: ^Conn) -> bool {
+	t := c._tls
+	if t == nil || t.failed != .None { return false }
+	if t.closing { return true }
+	t.closing = true
+	http.tls_engine.shutdown(t.session)
+	tls_drain(t)
+	tls_flush(c)
+	if !t.writing && len(t.out) == 0 && len(t.sending) == 0 {
+		if t.closing { t.closing = false }
+		return false
+	}
+	return true
+}
+
+// Frames up to this total are coalesced into one TLS write instead of one write per frame.
+@(private)
+TLS_COALESCE_LIMIT :: 64 * 1024
+
+@(private)
 tls_send :: proc(c: ^Conn, bufs: [][]byte, timeout: time.Duration, done: Send_Done) {
 	t := c._tls
 	assert(t.send_done == nil)
-	if t.failed != .None {
-		done(c, 0, t.failed)
+	if t.failed != .None || t.closing {
+		done(c, 0, t.failed if t.failed != .None else .Closed)
 		return
 	}
 
 	total := 0
+	non_empty := 0
 	for b in bufs {
 		if len(b) == 0 { continue }
-		// The engine works on memory, so the whole buffer is taken.
-		if http.tls_engine.write(t.session, b) != .Ok {
-			log.debugf("websocket: TLS write failed: %s", http.tls_engine.error_string())
-			t.failed = .Failed
-			done(c, 0, .Failed)
-			return
-		}
 		total += len(b)
+		non_empty += 1
+	}
+
+	failed := false
+	if non_empty > 1 && total <= TLS_COALESCE_LIMIT {
+		// Many small queued frames: one copy into the reusable scratch buffer, then one record.
+		clear(&t.scratch)
+		reserve(&t.scratch, total)
+		for b in bufs {
+			if len(b) > 0 { append(&t.scratch, ..b) }
+		}
+		failed = http.tls_engine.write(t.session, t.scratch[:]) != .Ok
+	} else if total > 0 {
+		// A single frame (or a large batch): write directly, no extra copy.
+		for b in bufs {
+			if len(b) == 0 { continue }
+			// The engine works on memory, so the whole buffer is taken.
+			if http.tls_engine.write(t.session, b) != .Ok {
+				failed = true
+				break
+			}
+		}
+	}
+	if failed {
+		log.debugf("websocket: TLS write failed: %s", http.tls_engine.error_string())
+		t.failed = .Failed
+		done(c, 0, .Failed)
+		return
 	}
 
 	tls_drain(t)
@@ -339,16 +432,27 @@ tls_send :: proc(c: ^Conn, bufs: [][]byte, timeout: time.Duration, done: Send_Do
 	tls_flush(c)
 }
 
-// Writes the queued ciphertext, one send at a time, in order.
+// Writes the queued ciphertext, one partial-progress send at a time, in order.
 @(private)
 tls_flush :: proc(c: ^Conn) {
 	t := c._tls
 	tls_drain(t)
-	if t.writing || len(t.out) == 0 || t.failed != .None || c._aborting { return }
+	if t.writing { return }
+	if t.failed != .None || (c._aborting && !t.closing) {
+		if t.closing { tls_finish_closing(c) }
+		return
+	}
+	if len(t.out) == 0 {
+		shrink_tls_buf(&t.sending)
+		if t.closing { tls_finish_closing(c) }
+		return
+	}
 
 	t.sending, t.out = t.out, t.sending
+	t.sending_pos = 0
+	shrink_tls_buf(&t.out)
 	t.writing = true
-	nbio.send_poly(c._socket, {t.sending[:]}, c, tls_on_cipher_sent, all = true, timeout = c._tls_write_timeout)
+	tls_send_chunk(c)
 }
 
 @(private)
@@ -369,15 +473,41 @@ tls_on_cipher_sent :: proc(op: ^nbio.Operation, c: ^Conn) {
 	if err := io_error(op.send.err); err != .None {
 		if t.failed == .None { t.failed = err }
 		clear(&t.sending)
+		t.sending_pos = 0
+		shrink_tls_buf(&t.sending)
 		if done := t.send_done; done != nil {
 			t.send_done = nil
 			done(c, 0, err)
 		}
+		if !connecting && t.closing { tls_finish_closing(c) }
+		return
+	}
+
+	remaining := len(t.sending) - t.sending_pos
+	sent := min(op.send.sent, remaining)
+	if sent <= 0 {
+		if t.failed == .None { t.failed = .Failed }
+		clear(&t.sending)
+		t.sending_pos = 0
+		shrink_tls_buf(&t.sending)
+		if done := t.send_done; done != nil {
+			t.send_done = nil
+			done(c, 0, .Failed)
+		}
+		if !connecting && t.closing { tls_finish_closing(c) }
+		return
+	}
+	t.sending_pos += sent
+	if t.sending_pos < len(t.sending) {
+		t.writing = true
+		tls_send_chunk(c)
 		return
 	}
 
 	t.written_total += len(t.sending)
 	clear(&t.sending)
+	t.sending_pos = 0
+	shrink_tls_buf(&t.sending)
 	if done := t.send_done; done != nil && t.written_total >= t.send_mark {
 		t.send_done = nil
 		done(c, t.send_plain, .None)

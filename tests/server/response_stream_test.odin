@@ -10,6 +10,7 @@ import "core:time"
 
 import http "../.."
 import "../../client"
+import server "../../server"
 
 @(test)
 response_stream_incremental_and_keep_alive :: proc(t: ^testing.T) {
@@ -18,32 +19,32 @@ response_stream_incremental_and_keep_alive :: proc(t: ^testing.T) {
 	context.allocator = quarantine_allocator(&q)
 
 	Drip_State :: struct {
-		stream: ^http.Response_Stream,
+		stream: ^server.Response_Stream,
 		step:   int,
 	}
 
-	h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	h := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		if req.url.path == "/ping" {
-			http.respond_plain(res, "pong")
+			server.respond_plain(res, "pong")
 			return
 		}
-		http.headers_set_unsafe(&res.headers, "x-stream", "yes")
+		http.headers_set(&res.headers, "x-stream", "yes")
 		st := new(Drip_State, context.temp_allocator)
-		st.stream = http.response_stream(res, .OK)
+		st.stream = server.response_stream(res, .OK)
 
 		tick :: proc(_: ^nbio.Operation, st: ^Drip_State) {
 			parts := [?]string{"one ", "two ", "three ", "four"}
 			if st.step < len(parts) {
-				err := http.response_stream_write_string(st.stream, parts[st.step])
+				err := server.response_stream_write_string(st.stream, parts[st.step])
 				st.step += 1
 				if err != .None {
-					http.response_stream_end(st.stream)
+					server.response_stream_end(st.stream)
 					return
 				}
 				nbio.timeout_poly(80 * time.Millisecond, st, tick)
 				return
 			}
-			http.response_stream_end(st.stream)
+			server.response_stream_end(st.stream)
 		}
 		nbio.timeout_poly(40 * time.Millisecond, st, tick)
 	})
@@ -87,7 +88,7 @@ response_stream_incremental_and_keep_alive :: proc(t: ^testing.T) {
 
 	testing.expectf(t, err == nil, "err %v", err)
 	testing.expect_value(t, res.status, http.Status.OK)
-	testing.expect_value(t, http.headers_get_unsafe(res.headers, "x-stream"), "yes")
+	testing.expect_value(t, http.headers_get(res.headers, "x-stream"), "yes")
 	testing.expect_value(t, strings.to_string(seen.body), "one two three four")
 	if len(seen.arrivals) >= 2 {
 		spread := seen.arrivals[len(seen.arrivals) - 1] - seen.arrivals[0]
@@ -108,30 +109,30 @@ response_stream_sse_end_to_end :: proc(t: ^testing.T) {
 	context.allocator = quarantine_allocator(&q)
 
 	SSE_State :: struct {
-		stream:  ^http.Response_Stream,
+		stream:  ^server.Response_Stream,
 		step:    int,
-		bad_err: http.Response_Stream_Error,
+		bad_err: server.Response_Stream_Error,
 	}
-	bad_err: http.Response_Stream_Error
+	bad_err: server.Response_Stream_Error
 
-	h := http.Handler{
+	h := server.Handler{
 		user_data = &bad_err,
-		handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
-			bad_out := (^http.Response_Stream_Error)(h.user_data)
+		handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
+			bad_out := (^server.Response_Stream_Error)(h.user_data)
 			st := new(SSE_State, context.temp_allocator)
-			st.stream = http.sse_start(res)
-			bad_out^ = http.sse_send(st.stream, {event = "bad\nname", data = "x"})
-			_ = http.sse_comment(st.stream, "open")
+			st.stream = server.sse_start(res)
+			bad_out^ = server.sse_send(st.stream, {event = "bad\nname", data = "x"})
+			_ = server.sse_comment(st.stream, "open")
 
 			send_next :: proc(_: ^nbio.Operation, st: ^SSE_State) {
 				switch st.step {
 				case 0:
-					_ = http.sse_send(st.stream, {event = "delta", id = "1", data = "line1\nline2", retry_ms = 2500})
+					_ = server.sse_send(st.stream, {event = "delta", id = "1", data = "line1\nline2", retry_ms = 2500})
 				case 1:
-					_ = http.sse_send(st.stream, {data = "plain\r\ntwo"})
+					_ = server.sse_send(st.stream, {data = "plain\r\ntwo"})
 				case 2:
-					_ = http.sse_send(st.stream, {data = "[DONE]"})
-					http.response_stream_end(st.stream)
+					_ = server.sse_send(st.stream, {data = "[DONE]"})
+					server.response_stream_end(st.stream)
 					return
 				}
 				st.step += 1
@@ -153,7 +154,7 @@ response_stream_sse_end_to_end :: proc(t: ^testing.T) {
 	sse: client.SSE
 	client.sse_init(&sse, proc(ev: client.SSE_Event, ud: rawptr) -> bool {
 		g := (^Got)(ud)
-		append(&g.events, fmt.aprintf("%s|%s|%s", ev.type, ev.id, ev.data, allocator = context.temp_allocator))
+		append(&g.events, fmt.aprintf("%s|%s|%s", ev.type, ev.id, ev.data, allocator = g.events.allocator))
 		return true
 	}, &got)
 	defer client.sse_destroy(&sse)
@@ -169,9 +170,9 @@ response_stream_sse_end_to_end :: proc(t: ^testing.T) {
 	defer client.response_destroy(&res)
 
 	testing.expectf(t, err == nil, "err %v", err)
-	testing.expect_value(t, bad_err, http.Response_Stream_Error.Invalid_Event)
-	testing.expect_value(t, http.headers_get_unsafe(res.headers, "content-type"), "text/event-stream")
-	testing.expect_value(t, http.headers_get_unsafe(res.headers, "cache-control"), "no-cache")
+	testing.expect_value(t, bad_err, server.Response_Stream_Error.Invalid_Event)
+	testing.expect_value(t, http.headers_get(res.headers, "content-type"), "text/event-stream")
+	testing.expect_value(t, http.headers_get(res.headers, "cache-control"), "no-cache")
 	testing.expect_value(t, sse.retry_ms, 2500)
 	want := []string{"delta|1|line1\nline2", "message|1|plain\ntwo", "message|1|[DONE]"}
 	testing.expectf(t, fmt.tprint(got.events[:]) == fmt.tprint(want), "got %v", got.events[:])
@@ -183,11 +184,11 @@ response_stream_head_http10_and_tls :: proc(t: ^testing.T) {
 	q: Quarantine
 	context.allocator = quarantine_allocator(&q)
 
-	h := http.handler(proc(req: ^http.Request, res: ^http.Response) {
-		s := http.response_stream(res, .OK)
-		_ = http.response_stream_write_string(s, "alpha-")
-		_ = http.response_stream_write_string(s, "beta")
-		http.response_stream_end(s)
+	h := server.handler(proc(req: ^server.Request, res: ^server.Response) {
+		s := server.response_stream(res, .OK)
+		_ = server.response_stream_write_string(s, "alpha-")
+		_ = server.response_stream_write_string(s, "beta")
+		server.response_stream_end(s)
 	})
 
 	// Plain HTTP: HEAD sends heading only, HTTP/1.0 sends raw unchunked body and closes.
@@ -201,8 +202,8 @@ response_stream_head_http10_and_tls :: proc(t: ^testing.T) {
 	testing.expectf(t, status_of(http10) == 200 && !strings.contains(http10, "transfer-encoding") && strings.has_suffix(http10, "\r\n\r\nalpha-beta"), "http10: %q", http10)
 
 	// Over server TLS: streaming works identically.
-	opts := http.Default_Server_Opts
-	opts.tls = http.TLS_Opts{
+	opts := server.Default_Server_Opts
+	opts.tls = server.TLS_Opts{
 		cert_file = TLS_DIR + "server_a.pem",
 		key_file  = TLS_DIR + "server_a.key",
 	}
@@ -221,14 +222,14 @@ response_stream_backpressure :: proc(t: ^testing.T) {
 	context.allocator = quarantine_allocator(&q)
 
 	Producer :: struct {
-		stream:    ^http.Response_Stream,
+		stream:    ^server.Response_Stream,
 		remaining: int,
 		hit_full:  ^bool,
 	}
 	hit_full := false
-	h := http.Handler{
+	h := server.Handler{
 		user_data = &hit_full,
-		handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
+		handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
 			p := new(Producer, context.temp_allocator)
 			p.remaining = 16
 			p.hit_full  = (^bool)(h.user_data)
@@ -237,20 +238,20 @@ response_stream_backpressure :: proc(t: ^testing.T) {
 				chunk: [4096]byte
 				for &b in chunk { b = 'x' }
 				for p.remaining > 0 {
-					err := http.response_stream_write(p.stream, chunk[:])
+					err := server.response_stream_write(p.stream, chunk[:])
 					if err == .Queue_Full {
 						p.hit_full^ = true
 						return
 					}
 					if err != .None {
-						http.response_stream_end(p.stream)
+						server.response_stream_end(p.stream)
 						return
 					}
 					p.remaining -= 1
 				}
-				http.response_stream_end(p.stream)
+				server.response_stream_end(p.stream)
 			}
-			p.stream = http.response_stream(res, .OK, {max_buffer = 8192, user_data = p, on_drain = pump})
+			p.stream = server.response_stream(res, .OK, {max_buffer = 8192, user_data = p, on_drain = pump})
 			pump(p)
 		},
 	}
@@ -271,7 +272,7 @@ response_stream_shutdown_and_disconnect :: proc(t: ^testing.T) {
 	context.allocator = quarantine_allocator(&q)
 
 	Idle_Stream :: struct {
-		stream:   ^http.Response_Stream,
+		stream:   ^server.Response_Stream,
 		timer:    ^nbio.Operation,
 		notified: ^bool,
 	}
@@ -285,30 +286,30 @@ response_stream_shutdown_and_disconnect :: proc(t: ^testing.T) {
 	}
 	shared := Shared{&started, &notified}
 
-	h := http.Handler{
+	h := server.Handler{
 		user_data = &shared,
-		handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
+		handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
 			sh := (^Shared)(h.user_data)
 			st := new(Idle_Stream, context.temp_allocator)
 			st.notified = sh.notified
-			st.stream = http.sse_start(res, {
+			st.stream = server.sse_start(res, {
 				user_data = st,
 				on_shutdown = proc(ud: rawptr) {
 					st := (^Idle_Stream)(ud)
 					st.notified^ = true
 					nbio.remove(st.timer)
-					http.response_stream_end(st.stream)
+					server.response_stream_end(st.stream)
 				},
 			})
-			_ = http.sse_comment(st.stream, "waiting")
+			_ = server.sse_comment(st.stream, "waiting")
 			st.timer = nbio.timeout_poly(10 * time.Second, st, proc(_: ^nbio.Operation, st: ^Idle_Stream) {
-				http.response_stream_end(st.stream)
+				server.response_stream_end(st.stream)
 			})
 			sync.atomic_mutex_unlock(sh.started)
 		},
 	}
 
-	opts := http.Default_Server_Opts
+	opts := server.Default_Server_Opts
 	opts.shutdown_timeout = 5 * time.Second
 	ts := server_start(t, h, opts)
 

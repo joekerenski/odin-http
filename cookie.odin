@@ -5,12 +5,15 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 
-Cookie_Same_Site :: enum {
+Same_Site :: enum {
 	Unspecified,
 	None,
 	Strict,
 	Lax,
 }
+
+Cookie_Same_Site :: Same_Site
+SameSite :: Same_Site
 
 Cookie :: struct {
 	_raw:         string,
@@ -23,12 +26,13 @@ Cookie :: struct {
 	http_only:    bool,
 	partitioned:  bool,
 	secure:       bool,
-	same_site:    Cookie_Same_Site,
+	same_site:    Same_Site,
 }
 
 // Reports whether the cookie can be written without injecting attributes or headers:
 // the name is a token, the value consists of cookie-octets (optionally in double quotes, RFC 6265 4.1.1),
-// and domain/path contain no ';' or control characters.
+// Domain is a valid host name, Path contains no ';' or control characters, and the browser security
+// rules for SameSite=None / Partitioned (both require Secure) are met.
 cookie_valid :: proc(c: Cookie) -> bool {
 	is_cookie_octet :: proc(b: byte) -> bool {
 		// %x21 / %x23-2B / %x2D-3A / %x3C-5B / %x5D-7E: US-ASCII without CTLs, whitespace, DQUOTE, comma, semicolon and backslash.
@@ -39,6 +43,32 @@ cookie_valid :: proc(c: Cookie) -> bool {
 			if s[i] < 0x20 || s[i] == 0x7f || s[i] == ';' { return false }
 		}
 		return true
+	}
+	is_domain_value :: proc(s: string) -> bool {
+		if len(s) == 0 { return false }
+		rest := s
+		// A legacy leading dot is ignored by browsers; accept it but require a label after it.
+		if rest[0] == '.' { rest = rest[1:] }
+		if len(rest) == 0 || len(rest) > 253 { return false }
+
+		label_len := 0
+		for i in 0 ..< len(rest) {
+			c := rest[i]
+			if c == '.' {
+				if label_len == 0 || label_len > 63 || rest[i - 1] == '-' { return false }
+				label_len = 0
+			} else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+				label_len += 1
+				if label_len > 63 { return false }
+			} else if c == '-' {
+				if label_len == 0 { return false }
+				label_len += 1
+				if label_len > 63 { return false }
+			} else {
+				return false
+			}
+		}
+		return label_len > 0 && rest[len(rest) - 1] != '-'
 	}
 
 	if !is_token(c.name) { return false }
@@ -51,8 +81,9 @@ cookie_valid :: proc(c: Cookie) -> bool {
 		if !is_cookie_octet(v[i]) { return false }
 	}
 
-	if d, ok := c.domain.(string); ok && !is_attr_value(d) { return false }
+	if d, ok := c.domain.(string); ok && !is_domain_value(d) { return false }
 	if p, ok := c.path.(string); ok && !is_attr_value(p) { return false }
+	if (c.same_site == .None || c.partitioned) && !c.secure { return false }
 	return true
 }
 
@@ -111,14 +142,21 @@ cookie_write :: proc(w: io.Writer, c: Cookie) -> io.Error {
 	return nil
 }
 
-// Builds the Set-Cookie header string representation of the given cookie.
+// Builds the Set-Cookie header string representation of the given cookie. Returns "" if the cookie
+// is not valid, see `cookie_valid`.
 cookie_string :: proc(c: Cookie, allocator := context.allocator) -> string {
+	if !cookie_valid(c) { return "" }
+
 	b: strings.Builder
 	strings.builder_init(&b, 0, 20, allocator)
 
 	cookie_write(strings.to_writer(&b), c)
 
-	return strings.to_string(b)
+	// `delete` on the result frees exactly `len` bytes, so return a right-sized copy rather than the
+	// builder's (possibly larger) backing buffer.
+	res := strings.clone(strings.to_string(b), allocator)
+	strings.builder_destroy(&b)
+	return res
 }
 
 // Parses a Set-Cookie header value following RFC 6265 5.2: the name must be non-empty, the value may
@@ -126,6 +164,8 @@ cookie_string :: proc(c: Cookie, allocator := context.allocator) -> string {
 //
 // All the returned strings (inside cookie) are slices into the given value string, nothing is allocated.
 cookie_parse :: proc(value: string, allocator := context.allocator) -> (cookie: Cookie, ok: bool) {
+	// Kept for API compatibility: the returned cookie aliases `value`, nothing is allocated.
+	_ = allocator
 	cookie._raw = value
 
 	pair, _, attrs := strings.partition(value, ";")
@@ -135,6 +175,9 @@ cookie_parse :: proc(value: string, allocator := context.allocator) -> (cookie: 
 	cookie.name  = trim_ows(pair[:eq])
 	cookie.value = trim_ows(pair[eq + 1:])
 	if len(cookie.name) == 0 { return }
+	if len(cookie.value) >= 2 && cookie.value[0] == '"' && cookie.value[len(cookie.value) - 1] == '"' {
+		cookie.value = cookie.value[1:len(cookie.value) - 1]
+	}
 
 	rest := attrs
 	for part in strings.split_iterator(&rest, ";") {
@@ -350,14 +393,15 @@ cookie_date_parse :: proc(value: string) -> (t: time.Time, ok: bool) {
 }
 
 /*
-Retrieves the cookie with the given `key` out of the requests `Cookie` header.
+Retrieves the cookie with the given `key` out of the request's `Cookie` header. `r` may be any
+struct with a `headers: Headers` field (such as the server's Request).
 
 If the same key is in the header multiple times the first one is returned: browsers send cookies with
 more specific paths first, and a sibling (sub)domain can add a cookie with the same name but can't
 make it come first.
 */
-request_cookie_get :: proc(r: ^Request, key: string) -> (value: string, ok: bool) {
-	cookies := headers_get_unsafe(r.headers, "cookie") or_return
+request_cookie_get :: proc(r: ^$R, key: string) -> (value: string, ok: bool) {
+	cookies := headers_get(r.headers, "cookie") or_return
 
 	for k, v in request_cookies_iter(&cookies) {
 		if key == k { return v, true }
@@ -367,14 +411,15 @@ request_cookie_get :: proc(r: ^Request, key: string) -> (value: string, ok: bool
 }
 
 /*
-Allocates a map with the given allocator and puts all cookie pairs from the requests `Cookie` header into it.
+Allocates a map with the given allocator and puts all cookie pairs from the request's `Cookie`
+header into it. `r` may be any struct with a `headers: Headers` field.
 
 If the same key is in the header multiple times the first one is kept, see `request_cookie_get`.
 */
-request_cookies :: proc(r: ^Request, allocator := context.temp_allocator) -> (res: map[string]string) {
+request_cookies :: proc(r: ^$R, allocator := context.temp_allocator) -> (res: map[string]string) {
 	res.allocator = allocator
 
-	cookies := headers_get_unsafe(r.headers, "cookie") or_else ""
+	cookies := headers_get(r.headers, "cookie") or_else ""
 	for k, v in request_cookies_iter(&cookies) {
 		if k in res { continue }
 		res[k] = v

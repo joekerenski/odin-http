@@ -18,6 +18,7 @@ import "core:time"
 
 import http "../.."
 import "../../client"
+import server "../../server"
 
 @(private="file")
 pattern :: proc(n: int, allocator := context.temp_allocator) -> []byte {
@@ -31,63 +32,59 @@ pattern :: proc(n: int, allocator := context.temp_allocator) -> []byte {
 proxy_port: int
 
 @(private="file")
-client_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+client_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		switch req.url.path {
 		case "/pattern":
 			n, _ := strconv.parse_int(http.query_get(req.url, "size"))
 			res.status = .OK
-			http.body_set(res, pattern(n))
-			http.respond(res)
+			server.body_set(res, pattern(n))
+			server.respond(res)
 		case "/echo":
-			http.body(req, -1, res, proc(res: rawptr, body: http.Body, err: http.Body_Error) {
-				res := (^http.Response)(res)
+			server.body(req, -1, res, proc(res: rawptr, body: server.Body, err: server.Body_Error) {
+				res := (^server.Response)(res)
 				if err != nil {
-					http.respond(res, http.body_error_status(err))
+					server.respond(res, server.body_error_status(err))
 					return
 				}
-				http.respond_plain(res, body)
+				server.respond_plain(res, body)
 			})
 		case "/inspect":
 			// What the client sent, and two cookies back.
 			trace, _ := http.headers_get(req.headers, "x-trace")
 			cookie, _ := http.headers_get(req.headers, "cookie")
 			append(&res.cookies, http.Cookie{name = "a", value = "1", http_only = true}, http.Cookie{name = "b", value = "2"})
-			http.respond_plain(res, fmt.tprintf("%s %s %s", http.method_string(req.line.(http.Requestline).method), trace, cookie))
+			server.respond_plain(res, fmt.tprintf("%s %s %s", http.method_string(req.method), trace, cookie))
 		case "/stream":
-			res.status = .OK
-			rw: http.Response_Writer
-			w := http.response_writer_init(&rw, res, nil)
-			for i in 0 ..< 1000 { fmt.wprintf(w, "line %i\n", i) }
-			io.close(w)
+			s := server.response_stream(res, .OK)
+			for i in 0 ..< 1000 { _ = server.response_stream_write_string(s, fmt.tprintf("line %i\n", i)) }
+			server.response_stream_end(s)
 		case "/stream-destroy":
-			// Ended with io.destroy, which closes the stream before destroying it.
-			res.status = .OK
-			buf: [64]byte
-			rw: http.Response_Writer
-			w := http.response_writer_init(&rw, res, buf[:])
+			// Ended with io.destroy, which closes the writer before destroying it.
+			w := server.response_writer(res)
 			for i in 0 ..< 100 { fmt.wprintf(w, "line %i\n", i) }
 			io.destroy(w)
+			server.respond(res)
 		case "/empty":
-			http.respond(res, http.Status.No_Content)
+			server.respond(res, http.Status.No_Content)
 		case "/proxy":
 			// A handler calling another server (here: this one) without blocking its thread.
 			r: client.Request
 			client.request_init(&r, .Get, context.temp_allocator)
 			err := client.request_async(&r, fmt.tprintf("http://127.0.0.1:%i/pattern?size=100000", proxy_port), client.Default_Opts, res, proc(up: client.Response, err: client.Error, user_data: rawptr) {
-				res := (^http.Response)(user_data)
+				res := (^server.Response)(user_data)
 				if err != nil {
-					http.respond_plain(res, fmt.tprint("upstream failed:", err), .Bad_Gateway)
+					server.respond_plain(res, fmt.tprint("upstream failed:", err), .Bad_Gateway)
 					return
 				}
 				up := up
 				defer client.response_destroy(&up)
 				ok := bytes.equal(transmute([]byte)up.body, pattern(100000))
-				http.respond_plain(res, fmt.tprintf("upstream %v %i %v", int(up.status), len(up.body), ok))
+				server.respond_plain(res, fmt.tprintf("upstream %v %i %v", int(up.status), len(up.body), ok))
 			})
-			if err != nil { http.respond_plain(res, fmt.tprint("request_async:", err), .Bad_Gateway) }
+			if err != nil { server.respond_plain(res, fmt.tprint("request_async:", err), .Bad_Gateway) }
 		case:
-			http.respond(res, http.Status.Not_Found)
+			server.respond(res, http.Status.Not_Found)
 		}
 	})
 }
@@ -133,7 +130,7 @@ client_against_server :: proc(t: ^testing.T) {
 		want := strings.builder_make(context.temp_allocator)
 		for i in 0 ..< 1000 { fmt.sbprintf(&want, "line %i\n", i) }
 		testing.expectf(t, err == nil && res.body == strings.to_string(want), "%v %i", err, len(res.body))
-		testing.expect_value(t, http.headers_get_unsafe(res.headers, "transfer-encoding"), "chunked")
+		testing.expect_value(t, http.headers_get(res.headers, "transfer-encoding"), "chunked")
 		client.response_destroy(&res)
 	}
 	{
@@ -147,7 +144,7 @@ client_against_server :: proc(t: ^testing.T) {
 		req: client.Request
 		client.request_init(&req, .Head, context.temp_allocator)
 		res, err := client.request(&req, fmt.tprintf("%s/pattern?size=%i", base, 1000))
-		testing.expectf(t, err == nil && res.status == .OK && res.body == "" && http.headers_get_unsafe(res.headers, "content-length") == "1000", "%v %v", err, res.headers)
+		testing.expectf(t, err == nil && res.status == .OK && res.body == "" && http.headers_get(res.headers, "content-length") == "1000", "%v %v", err, res.headers)
 		client.response_destroy(&res)
 	}
 	{
@@ -289,7 +286,7 @@ client_canned_responses :: proc(t: ^testing.T) {
 			testing.expectf(t, int(res.status) == c.status && res.body == c.body, "%.40q: %v %q", c.response, res.status, res.body)
 		}
 		if c.err == nil && c.status == 200 && strings.contains(c.response, "X-Sum") {
-			testing.expect_value(t, http.headers_get_unsafe(res.trailers, "x-sum"), "9")
+			testing.expect_value(t, http.headers_get(res.trailers, "x-sum"), "9")
 		}
 		client.response_destroy(&res)
 	}
@@ -347,10 +344,10 @@ client_timeouts_and_failures :: proc(t: ^testing.T) {
 
 // Answers with the client's port, so the test sees which connection a request came on.
 @(private="file")
-port_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+port_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		if req.url.path == "/close" { http.headers_set_close(&res.headers) }
-		http.respond_plain(res, fmt.tprint(req.client.port))
+		server.respond_plain(res, fmt.tprint(req.client.port))
 	})
 }
 
@@ -367,7 +364,7 @@ client_keep_alive :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	q: Quarantine
 	context.allocator = quarantine_allocator(&q)
-	opts := http.Default_Server_Opts
+	opts := server.Default_Server_Opts
 	opts.idle_timeout = 300 * time.Millisecond
 	ts := server_start(t, port_handler(), opts)
 	defer server_stop(ts)

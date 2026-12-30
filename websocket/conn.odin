@@ -15,7 +15,7 @@ import "core:net"
 import "core:strings"
 import "core:time"
 
-import http ".."
+import server "../server"
 
 Opts :: struct {
 	// Largest message (after reassembling fragments and decompressing) accepted, bigger ones close
@@ -23,8 +23,8 @@ Opts :: struct {
 	max_message_size:  int,
 	// Largest single frame accepted, defaults to `max_message_size`.
 	max_frame_size:    int,
-	// Most bytes of data frames queued for sending; `send` returns `.Queue_Full` beyond it.
-	// Control frames are not limited. Defaults to 4MiB.
+	// Most bytes of data frames (payload plus per-frame overhead) queued for sending; `send`
+	// returns `.Queue_Full` beyond it. Control frames have a separate small cap. Defaults to 4MiB.
 	send_queue_limit:  int,
 	// Send a ping after this long without receiving anything, defaults to 30s. Negative disables.
 	ping_interval:     time.Duration,
@@ -47,7 +47,7 @@ Opts :: struct {
 	// requests with an Origin are only accepted if it names the same host as the Host header
 	// (browsers always send Origin, so this blocks cross-site WebSocket hijacking); requests without
 	// one are accepted. Use `allow_any_origin` to accept everything.
-	check_origin:      proc(req: ^http.Request, origin: string) -> bool,
+	check_origin:      proc(req: ^server.Request, origin: string) -> bool,
 }
 
 Message_Kind :: enum u8 {
@@ -114,7 +114,7 @@ Conn :: struct {
 	_temp:         mem.Allocator,
 	// Closes the socket and frees what the role owns, right before `c` is freed.
 	_release:      proc(c: ^Conn),
-	_h:            http.Hijacked,
+	_h:            server.Hijacked,
 	_client:       ^Client_State,
 	// Client wss:// connections, see tls.odin.
 	_tls:               ^Tls,
@@ -147,10 +147,14 @@ Conn :: struct {
 	_ping_sent:      time.Time,
 	_awaiting_pong:  bool,
 
-	// Write side.
-	_queue:         [dynamic]Out_Frame,
-	_queued_bytes:  int,
-	_send_pending:  bool,
+	// Write side. Frames wait in a circular buffer (ring) so popping sent frames is O(1):
+	// valid entries are `_queue_buf[(_queue_head + i) % len(_queue_buf)]` for i in 0 ..< _queue_len.
+	_queue_buf:        []Out_Frame,
+	_queue_head:       int,
+	_queue_len:        int,
+	_queued_bytes:     int,
+	_queued_controls:  int,
+	_send_pending:     bool,
 	// Frames at the front of the queue that the pending send covers.
 	_inflight:      int,
 
@@ -221,14 +225,128 @@ can_share_frames :: proc(c: ^Conn) -> bool {
 	return c.role == .Server && !c.compressed
 }
 
+@(private)
+MAX_PENDING_CONTROLS :: 64
+@(private)
+BUF_SHRINK_THRESHOLD :: 64 * 1024
+
+// Bytes accounted against `send_queue_limit` for a queued data frame, including the queue entry.
+@(private)
+queued_frame_bytes :: proc(buf_len: int) -> int {
+	return size_of(Out_Frame) + buf_len
+}
+
+// --- Send queue (ring buffer) ---
+
+@(private)
+QUEUE_INITIAL_CAP :: 8
+@(private)
+QUEUE_SHRINK_THRESHOLD :: 64
+
+@(private)
+queue_at :: #force_inline proc(c: ^Conn, i: int) -> ^Out_Frame {
+	return &c._queue_buf[(c._queue_head + i) % len(c._queue_buf)]
+}
+
+@(private)
+queue_grow :: proc(c: ^Conn, min_cap: int) {
+	old := c._queue_buf
+	new_cap := max(QUEUE_INITIAL_CAP, len(old) * 2)
+	if new_cap < min_cap { new_cap = min_cap }
+	next := make([]Out_Frame, new_cap, c._allocator)
+	for i in 0 ..< c._queue_len { next[i] = queue_at(c, i)^ }
+	if old != nil { delete(old, c._allocator) }
+	c._queue_buf = next
+	c._queue_head = 0
+}
+
+@(private)
+queue_push :: proc(c: ^Conn, f: Out_Frame) {
+	if c._queue_len == len(c._queue_buf) {
+		queue_grow(c, c._queue_len + 1)
+	}
+	c._queue_buf[(c._queue_head + c._queue_len) % len(c._queue_buf)] = f
+	c._queue_len += 1
+}
+
+@(private)
+queue_insert :: proc(c: ^Conn, at: int, f: Out_Frame) {
+	idx := clamp(at, 0, c._queue_len)
+	if c._queue_len == len(c._queue_buf) {
+		queue_grow(c, c._queue_len + 1)
+	}
+	for i := c._queue_len; i > idx; i -= 1 {
+		queue_at(c, i)^ = queue_at(c, i - 1)^
+	}
+	queue_at(c, idx)^ = f
+	c._queue_len += 1
+}
+
+@(private)
+queue_pop_front :: proc(c: ^Conn) -> Out_Frame {
+	f := c._queue_buf[c._queue_head]
+	c._queue_buf[c._queue_head] = {}
+	c._queue_len -= 1
+	if c._queue_len == 0 {
+		c._queue_head = 0
+		if len(c._queue_buf) > QUEUE_SHRINK_THRESHOLD {
+			delete(c._queue_buf, c._allocator)
+			c._queue_buf = nil
+		}
+	} else {
+		c._queue_head = (c._queue_head + 1) % len(c._queue_buf)
+	}
+	return f
+}
+
+@(private)
+queue_free_all :: proc(c: ^Conn) {
+	for i in 0 ..< c._queue_len { frame_free(c, queue_at(c, i)^) }
+	if c._queue_buf != nil { delete(c._queue_buf, c._allocator) }
+	c._queue_buf, c._queue_head, c._queue_len = nil, 0, 0
+}
+
+// Initial encoded frame size (header + payload) for a data frame before compression.
+@(private)
+frame_cost_for_payload :: proc(c: ^Conn, payload_len: int) -> int {
+	hdr := 2
+	if payload_len >= 126 && payload_len <= 0xFFFF {
+		hdr += 2
+	} else if payload_len > 0xFFFF {
+		hdr += 8
+	}
+	if c.role == .Client { hdr += 4 }
+	return size_of(Out_Frame) + hdr + payload_len
+}
+
+@(private)
+shrink_empty_buf :: proc(buf: ^[dynamic]byte) {
+	if len(buf^) == 0 && cap(buf^) > BUF_SHRINK_THRESHOLD {
+		allocator := buf.allocator
+		delete(buf^)
+		buf^ = {}
+		buf.allocator = allocator
+	}
+}
+
+@(private)
+account_frame_removed :: proc(c: ^Conn, f: Out_Frame) {
+	if f.data {
+		c._queued_bytes -= queued_frame_bytes(len(f.buf))
+	} else if !f.close {
+		c._queued_controls -= 1
+	}
+}
+
 // Queues a shared frame; same rules as `send`.
 @(private)
 queue_shared_frame :: proc(c: ^Conn, sf: ^Shared_Frame, payload_len: int) -> Send_Result {
 	if c.state != .Open || c._aborting { return .Closed }
-	if c._queued_bytes + payload_len > c._opts.send_queue_limit { return .Queue_Full }
+	cost := queued_frame_bytes(len(sf.buf))
+	if cost > c._opts.send_queue_limit - c._queued_bytes { return .Queue_Full }
 	sf.refs += 1
-	append(&c._queue, Out_Frame{buf = sf.buf, shared = sf, payload_len = payload_len, data = true})
-	c._queued_bytes += payload_len
+	queue_push(c, Out_Frame{buf = sf.buf, shared = sf, payload_len = payload_len, data = true})
+	c._queued_bytes += cost
 	send_next(c)
 	return .Ok
 }
@@ -266,7 +384,7 @@ close :: proc(c: ^Conn, code: Close_Code = .Normal, reason := "") {
 	start_close(c, u16(code), reason, after_send = false)
 }
 
-// Bytes of data frames waiting to be sent.
+// Bytes of data frames (payload plus per-frame overhead) waiting to be sent.
 queued_bytes :: proc(c: ^Conn) -> int {
 	return c._queued_bytes
 }
@@ -280,6 +398,13 @@ conn_init :: proc(c: ^Conn, role: Role, opts: Opts, callbacks: Callbacks, alloca
 	c._cb = callbacks
 	c.user_data = callbacks.user_data
 	c._opts = opts
+	if len(c._opts.subprotocols) > 0 {
+		subs := make([]string, len(c._opts.subprotocols), allocator)
+		for s, i in c._opts.subprotocols { subs[i] = strings.clone(s, allocator) }
+		c._opts.subprotocols = subs
+	} else {
+		c._opts.subprotocols = nil
+	}
 	if c._opts.max_message_size <= 0 { c._opts.max_message_size = 1 * mem.Megabyte }
 	if c._opts.max_frame_size   <= 0 { c._opts.max_frame_size   = c._opts.max_message_size }
 	if c._opts.send_queue_limit <= 0 { c._opts.send_queue_limit = 4 * mem.Megabyte }
@@ -287,9 +412,8 @@ conn_init :: proc(c: ^Conn, role: Role, opts: Opts, callbacks: Callbacks, alloca
 	if c._opts.pong_timeout     <= 0 { c._opts.pong_timeout     = 30 * time.Second }
 	if c._opts.close_timeout    <= 0 { c._opts.close_timeout    = 5 * time.Second }
 	c._write_timeout = c._opts.write_timeout
-	c._rbuf.allocator  = allocator
-	c._msg.allocator   = allocator
-	c._queue.allocator = allocator
+	c._rbuf.allocator = allocator
+	c._msg.allocator  = allocator
 }
 
 // Sets up compression with the negotiated parameters, false when zlib failed.
@@ -315,6 +439,17 @@ conn_init_compression :: proc(c: ^Conn, p: Deflate_Params) -> bool {
 conn_destroy_compression :: proc(c: ^Conn) {
 	deflater_destroy(&c._deflate)
 	inflater_destroy(&c._inflate)
+}
+
+@(private)
+conn_free_subprotocols :: proc(c: ^Conn) {
+	if len(c.subprotocol) > 0 {
+		delete(c.subprotocol, c._allocator)
+		c.subprotocol = ""
+	}
+	for s in c._opts.subprotocols { delete(s, c._allocator) }
+	delete(c._opts.subprotocols, c._allocator)
+	c._opts.subprotocols = nil
 }
 
 // The handshake is done: the connection is open. `buffered` are bytes already read after it.
@@ -344,7 +479,7 @@ conn_open :: proc(c: ^Conn, buffered: []byte) {
 
 @(private)
 start_recv :: proc(c: ^Conn) {
-	if c._recv_pending || c._aborting { return }
+	if c._recv_pending || c._aborting || c._fail_code != 0 { return }
 
 	// Room for at least one header + a decent chunk.
 	if cap(c._rbuf) - len(c._rbuf) < 4096 {
@@ -372,13 +507,12 @@ on_recv :: proc(c: ^Conn, received: int, err: IO_Error) {
 		if err == .Timeout {
 			log.debug("websocket: peer did not finish closing in time")
 		}
-		abort(c)
+		abort(c, graceful = err == .Closed && c._tls != nil)
 		return
 	}
 
 	(^runtime.Raw_Dynamic_Array)(&c._rbuf).len += received
 	c._last_rx = nbio.now()
-	c._awaiting_pong = false
 
 	context.temp_allocator = c._temp
 	process(c)
@@ -432,15 +566,15 @@ on_keepalive :: proc(_: ^nbio.Operation, c: ^Conn) {
 process :: proc(c: ^Conn) {
 	defer compact(c)
 
-	// After the peer's close frame nothing else is processed.
-	if c._close_received {
+	// After the peer's close frame or a local failure nothing else is processed.
+	if c._close_received || c._fail_code != 0 {
 		clear(&c._rbuf)
 		c._rstart = 0
 		return
 	}
 
 	allowed_rsv: u8 = RSV1 if c.compressed else 0
-	for !c._aborting && !c._close_received {
+	for !c._aborting && !c._close_received && c._fail_code == 0 {
 		avail := c._rbuf[c._rstart:]
 		h, hl, res := parse_header(avail, require_mask = c.role == .Server, allowed_rsv = allowed_rsv)
 		switch res {
@@ -450,17 +584,39 @@ process :: proc(c: ^Conn) {
 		}
 
 		if !is_control(h.opcode) {
-			if h.payload_len > c._opts.max_frame_size || len(c._msg) + h.payload_len > c._opts.max_message_size {
+			if h.payload_len > c._opts.max_frame_size {
 				fail(c, .Message_Too_Big)
 				return
 			}
+			// Compressed bytes aren't message bytes: `inflate_append` enforces the decompressed limit.
+			compressed_frame := h.rsv & RSV1 != 0 || (h.opcode == .Continuation && c._msg_active && c._msg_compressed)
+			if !compressed_frame {
+				if len(c._msg) > c._opts.max_message_size || h.payload_len > c._opts.max_message_size - len(c._msg) {
+					fail(c, .Message_Too_Big)
+					return
+				}
+			}
 		}
 
+		if h.payload_len > max(int) - hl {
+			fail(c, .Message_Too_Big)
+			return
+		}
 		total := hl + h.payload_len
+		if total > max(int) - c._rstart {
+			fail(c, .Message_Too_Big)
+			return
+		}
 		if len(avail) < total {
-			// Make sure the whole frame fits once it arrives.
+			// Cap eager reservation so a stalled client claiming a huge frame cannot pin
+			// `max_frame_size` upfront before sending payload bytes; recv grows as data arrives.
 			compact(c)
-			reserve(&c._rbuf, c._rstart + total)
+			if total > max(int) - c._rstart {
+				fail(c, .Message_Too_Big)
+				return
+			}
+			want := min(total, BUF_SHRINK_THRESHOLD)
+			reserve(&c._rbuf, c._rstart + want)
 			return
 		}
 
@@ -471,15 +627,23 @@ process :: proc(c: ^Conn) {
 		handle_frame(c, h, payload)
 		free_all(context.temp_allocator)
 	}
+	if c._fail_code != 0 {
+		clear(&c._rbuf)
+		c._rstart = 0
+	}
 }
 
 @(private)
 compact :: proc(c: ^Conn) {
-	if c._rstart == 0 { return }
+	if c._rstart == 0 {
+		shrink_empty_buf(&c._rbuf)
+		return
+	}
 	remaining := len(c._rbuf) - c._rstart
 	copy(c._rbuf[:remaining], c._rbuf[c._rstart:])
 	resize(&c._rbuf, remaining)
 	c._rstart = 0
+	shrink_empty_buf(&c._rbuf)
 }
 
 @(private)
@@ -545,18 +709,41 @@ handle_frame :: proc(c: ^Conn, h: Frame_Header, payload: []byte) {
 		}
 		c._close_received = true
 		c._peer_code      = code
+		delete(c._peer_reason, c._allocator)
 		c._peer_reason    = strings.clone(reason, c._allocator)
+		drop_queued_non_close(c)
 		if !c._close_queued {
 			// Echo the code back, then the TCP connection is closed (see `finish_close`).
 			start_close(c, code, "", after_send = true)
 		} else if has_queued_close(c) {
 			// Our close frame is still on its way, finish once it's out.
 			c._close_after_send = true
+			if !c._send_pending { send_next(c) }
 		} else {
 			// This is the reply to our close: done.
 			finish_close(c)
 		}
 	}
+}
+
+// When the peer closes, only the close reply (and anything already in flight) should go out:
+// queued data and control frames are dropped.
+@(private)
+drop_queued_non_close :: proc(c: ^Conn) {
+	start := c._inflight if c._send_pending else 0
+	if start > c._queue_len { start = c._queue_len }
+	keep := start
+	for i := start; i < c._queue_len; i += 1 {
+		f := queue_at(c, i)^
+		if f.close {
+			if keep != i { queue_at(c, keep)^ = f }
+			keep += 1
+			continue
+		}
+		account_frame_removed(c, f)
+		frame_free(c, f)
+	}
+	c._queue_len = keep
 }
 
 // Appends an uncompressed fragment, false if the connection was failed.
@@ -608,6 +795,7 @@ finish_message :: proc(c: ^Conn) {
 	c._msg_active = false
 	deliver(c, c._msg_kind, c._msg[:])
 	clear(&c._msg)
+	shrink_empty_buf(&c._msg)
 }
 
 @(private)
@@ -629,6 +817,7 @@ fail :: proc(c: ^Conn, code: Close_Code) {
 	if c._fail_code == 0 { c._fail_code = u16(code) }
 	c._msg_active = false
 	clear(&c._msg)
+	shrink_empty_buf(&c._msg)
 	if c._close_queued {
 		abort(c)
 		return
@@ -659,10 +848,8 @@ start_close :: proc(c: ^Conn, code: u16, reason: string, after_send: bool) {
 	}
 	push_frame(c, .Close, payload[:n], is_close = true)
 
-	// Wait (a limited time) for the peer's close frame; unless we close right after sending.
-	if !after_send {
-		set_close_timer(c)
-	}
+	// Bound the whole close handshake (including flushing a close reply and waiting for EOF).
+	set_close_timer(c)
 }
 
 @(private)
@@ -671,6 +858,10 @@ set_close_timer :: proc(c: ^Conn) {
 	c._close_timer = nbio.timeout_poly(c._opts.close_timeout, c, proc(_: ^nbio.Operation, c: ^Conn) {
 		c._close_timer = nil
 		log.debug("websocket: peer did not finish closing in time")
+		if c._aborting {
+			if c._tls != nil { tls_force_shutdown(c) }
+			return
+		}
 		abort(c)
 	})
 }
@@ -683,7 +874,7 @@ to do it, so the server is the one in TIME_WAIT (RFC 6455 7.1.1).
 @(private)
 finish_close :: proc(c: ^Conn) {
 	if c.role == .Server {
-		abort(c)
+		abort(c, graceful = true)
 		return
 	}
 	if c._awaiting_eof { return }
@@ -694,7 +885,7 @@ finish_close :: proc(c: ^Conn) {
 
 @(private)
 has_queued_close :: proc(c: ^Conn) -> bool {
-	for f in c._queue { if f.close { return true } }
+	for i in 0 ..< c._queue_len { if queue_at(c, i).close { return true } }
 	return false
 }
 
@@ -704,12 +895,22 @@ has_queued_close :: proc(c: ^Conn) -> bool {
 queue_frame :: proc(c: ^Conn, opcode: Opcode, payload: []byte) -> Send_Result {
 	if c.state != .Open || c._aborting { return .Closed }
 	if is_control(opcode) {
+		if opcode != .Close && c._queued_controls >= MAX_PENDING_CONTROLS {
+			// A peer flooding pings without reading its pongs must not grow the queue forever.
+			fail(c, .Policy_Violation)
+			return .Closed
+		}
 		push_frame(c, opcode, payload)
 		return .Ok
 	}
 	// Checked before compressing: a compressed message that isn't sent would desync the peer's
 	// decompressor (the compression context carries over between messages).
-	if c._queued_bytes + len(payload) > c._opts.send_queue_limit {
+	if len(payload) > max(int) - 256 {
+		return .Queue_Full
+	}
+	cost := frame_cost_for_payload(c, len(payload))
+	if c.compressed && len(payload) >= COMPRESS_MIN_SIZE { cost += 16 }
+	if cost > c._opts.send_queue_limit - c._queued_bytes {
 		return .Queue_Full
 	}
 	if c.compressed && len(payload) >= COMPRESS_MIN_SIZE {
@@ -735,24 +936,31 @@ push_frame :: proc(c: ^Conn, opcode: Opcode, payload: []byte, is_close := false,
 	h := write_header(hdr[:], true, opcode, len(payload), mask, rsv)
 	buf := make([]byte, len(h) + len(payload), c._allocator)
 	copy(buf, h)
-	copy(buf[len(h):], payload)
-	if m, ok := mask.?; ok { apply_mask(buf[len(h):], m) }
+	if m, ok := mask.?; ok {
+		copy_and_mask(buf[len(h):], payload, m)
+	} else {
+		copy(buf[len(h):], payload)
+	}
 
 	f := Out_Frame{buf = buf, payload_len = len(payload), close = is_close, data = !is_control(opcode)}
-	if f.data { c._queued_bytes += len(payload) }
+	if f.data {
+		c._queued_bytes += queued_frame_bytes(len(buf))
+	} else if !f.close {
+		c._queued_controls += 1
+	}
 
 	// Pings/pongs jump ahead of queued data (but not of frames already being written, nor of
 	// earlier pings/pongs, so pongs go out in the order their pings came in);
 	// everything else, including close, keeps its order.
 	if opcode == .Ping || opcode == .Pong {
 		at := c._inflight if c._send_pending else 0
-		at = min(at, len(c._queue))
-		for at < len(c._queue) && !c._queue[at].data && !c._queue[at].close {
+		at = min(at, c._queue_len)
+		for at < c._queue_len && !queue_at(c, at).data && !queue_at(c, at).close {
 			at += 1
 		}
-		inject_at(&c._queue, at, f)
+		queue_insert(c, at, f)
 	} else {
-		append(&c._queue, f)
+		queue_push(c, f)
 	}
 	send_next(c)
 }
@@ -772,12 +980,12 @@ MAX_SEND_BATCH :: 64
 
 @(private)
 send_next :: proc(c: ^Conn) {
-	if c._send_pending || c._aborting || len(c._queue) == 0 { return }
+	if c._send_pending || c._aborting || c._queue_len == 0 { return }
 	// Everything queued (up to a limit) in one go: one operation for many small messages.
-	n := min(len(c._queue), MAX_SEND_BATCH)
+	n := min(c._queue_len, MAX_SEND_BATCH)
 	bufs: [MAX_SEND_BATCH][]byte
 	for i in 0 ..< n {
-		f := &c._queue[i]
+		f := queue_at(c, i)
 		bufs[i] = f.buf[f.sent:]
 	}
 	c._inflight = n
@@ -802,7 +1010,7 @@ on_sent :: proc(c: ^Conn, sent: int, err: IO_Error) {
 	sent := sent
 	done := 0
 	for i in 0 ..< c._inflight {
-		f := &c._queue[i]
+		f := queue_at(c, i)
 		left := len(f.buf) - f.sent
 		if sent < left {
 			f.sent += sent
@@ -815,19 +1023,19 @@ on_sent :: proc(c: ^Conn, sent: int, err: IO_Error) {
 	c._inflight = 0
 
 	close_sent := false
-	for f in c._queue[:done] {
-		if f.data { c._queued_bytes -= f.payload_len }
+	for _ in 0 ..< done {
+		f := queue_pop_front(c)
+		account_frame_removed(c, f)
 		if f.close { close_sent = true }
 		frame_free(c, f)
 	}
-	remove_range(&c._queue, 0, done)
 
 	if close_sent && (c._close_after_send || c._close_received) {
 		finish_close(c)
 		return
 	}
 
-	if len(c._queue) == 0 {
+	if c._queue_len == 0 {
 		if c._cb.on_drain != nil && c.state == .Open {
 			context.temp_allocator = c._temp
 			c._cb.on_drain(c)
@@ -839,11 +1047,16 @@ on_sent :: proc(c: ^Conn, sent: int, err: IO_Error) {
 // --- Teardown ---
 
 // Closes the TCP connection; the connection is finalized once pending operations complete.
+// With TLS and a graceful close, a close_notify is flushed before shutting the socket down.
 @(private)
-abort :: proc(c: ^Conn) {
+abort :: proc(c: ^Conn, graceful := false) {
 	if c._aborting { return }
 	c._aborting = true
 	c.state = .Closing
+	if graceful && tls_begin_shutdown(c) {
+		maybe_finalize(c)
+		return
+	}
 	net.shutdown(c._socket, .Both)
 	maybe_finalize(c)
 }
@@ -893,11 +1106,13 @@ maybe_finalize :: proc(c: ^Conn) {
 		c._cb.on_close(c, code, reason)
 	}
 
-	for f in c._queue { frame_free(c, f) }
-	delete(c._queue)
+	queue_free_all(c)
 	delete(c._rbuf)
 	delete(c._msg)
 	delete(c._peer_reason, c._allocator)
+	c._queued_bytes = 0
+	c._queued_controls = 0
+	conn_free_subprotocols(c)
 	conn_destroy_compression(c)
 
 	c._release(c)

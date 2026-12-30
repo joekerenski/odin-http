@@ -16,13 +16,14 @@ import "core:time"
 import http "../.."
 import "../../client"
 import ws "../../websocket"
+import server "../../server"
 
 TLS_DIR :: #directory + "/testdata/tls/"
 
 @(private="file")
-tls_opts :: proc(cert := "server_a", hsts: time.Duration = 0) -> http.Server_Opts {
-	opts := http.Default_Server_Opts
-	opts.tls = http.TLS_Opts{
+tls_opts :: proc(cert := "server_a", hsts: time.Duration = 0) -> server.Server_Opts {
+	opts := server.Default_Server_Opts
+	opts.tls = server.TLS_Opts{
 		cert_file    = strings.concatenate({TLS_DIR, cert, ".pem"}, context.temp_allocator),
 		key_file     = strings.concatenate({TLS_DIR, cert, ".key"}, context.temp_allocator),
 		hsts_max_age = hsts,
@@ -36,24 +37,24 @@ CA_A :: TLS_DIR + "ca_a.pem"
 CA_B :: TLS_DIR + "ca_b.pem"
 
 @(private="file")
-tls_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+tls_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		switch req.url.path {
 		case "/echo":
-			http.body(req, -1, res, proc(res: rawptr, body: http.Body, err: http.Body_Error) {
-				res := (^http.Response)(res)
+			server.body(req, -1, res, proc(res: rawptr, body: server.Body, err: server.Body_Error) {
+				res := (^server.Response)(res)
 				if err != nil {
-					http.respond(res, http.body_error_status(err))
+					server.respond(res, server.body_error_status(err))
 					return
 				}
-				http.respond_plain(res, body)
+				server.respond_plain(res, body)
 			})
 		case "/ws":
 			ws.upgrade(req, res, {compression = true, max_message_size = 4 * mem.Megabyte, send_queue_limit = 16 * mem.Megabyte}, {
 				on_message = proc(c: ^ws.Conn, kind: ws.Message_Kind, data: []byte) { ws.send(c, kind, data) },
 			})
 		case:
-			http.respond_plain(res, fmt.tprintf("tls=%v port=%v", req.tls, req.client.port))
+			server.respond_plain(res, fmt.tprintf("tls=%v port=%v", req.tls, req.client.port))
 		}
 	})
 }
@@ -72,7 +73,7 @@ tls_requests :: proc(t: ^testing.T) {
 	// Over TLS, the handler knows, and HSTS is sent.
 	res, err := client.get(fmt.tprintf("%s/", base), opts)
 	testing.expectf(t, err == nil && strings.has_prefix(res.body, "tls=true"), "%v %q", err, res.body)
-	testing.expect_value(t, http.headers_get_unsafe(res.headers, "strict-transport-security"), "max-age=31536000")
+	testing.expect_value(t, http.headers_get(res.headers, "strict-transport-security"), "max-age=31536000")
 	first_port := strings.clone(res.body, context.temp_allocator)
 	client.response_destroy(&res)
 
@@ -244,8 +245,8 @@ tls_certificate_reload :: proc(t: ^testing.T) {
 	}
 	install("server_a", cert, key)
 
-	opts := http.Default_Server_Opts
-	opts.tls = http.TLS_Opts{cert_file = cert, key_file = key, reload_interval = 100 * time.Millisecond}
+	opts := server.Default_Server_Opts
+	opts.tls = server.TLS_Opts{cert_file = cert, key_file = key, reload_interval = 100 * time.Millisecond}
 	ts := server_start(t, tls_handler(), opts)
 	defer server_stop(ts)
 	url := fmt.tprintf("https://localhost:%i/", ts.port)
@@ -272,24 +273,24 @@ tls_certificate_reload :: proc(t: ^testing.T) {
 tls_bad_certificate_files :: proc(t: ^testing.T) {
 	// The reasons are logged as errors, which is right for a server but fails a test.
 	context.logger = {}
-	s: http.Server
+	s: server.Server
 	for files in ([][2]string{
 		{"/does/not/exist.pem", TLS_DIR + "server_a.key"},
 		{TLS_DIR + "server_a.pem", "/does/not/exist.key"},
 		{TLS_DIR + "server_a.pem", TLS_DIR + "server_b.key"}, // Key of another certificate.
 		{TLS_DIR + "ca_a.pem", TLS_DIR + "ca_a.pem"},
 	}) {
-		opts := http.Default_Server_Opts
-		opts.tls = http.TLS_Opts{cert_file = files[0], key_file = files[1]}
-		err := http.listen(&s, {address = net.IP4_Loopback, port = 0}, opts)
-		testing.expectf(t, err == http.TLS_Error.Setup_Failed, "%v: %v", files, err)
+		opts := server.Default_Server_Opts
+		opts.tls = server.TLS_Opts{cert_file = files[0], key_file = files[1]}
+		err := server.listen(&s, {address = net.IP4_Loopback, port = 0}, opts)
+		testing.expectf(t, err == server.TLS_Error.Setup_Failed, "%v: %v", files, err)
 		s = {}
 	}
 }
 
 @(test)
 tls_redirect_to_https :: proc(t: ^testing.T) {
-	ts := server_start(t, http.redirect_to_https())
+	ts := server_start(t, server.redirect_to_https())
 	defer server_stop(ts)
 	Case :: struct { req: string, location: string }
 	for c in ([]Case{
@@ -302,7 +303,7 @@ tls_redirect_to_https :: proc(t: ^testing.T) {
 	resp := roundtrip(ts, "GET / HTTP/1.1\r\nHost: bad/host\r\nConnection: close\r\n\r\n")
 	testing.expectf(t, status_of(resp) == 400, "%q", resp)
 
-	other := server_start(t, http.redirect_to_https(8443))
+	other := server_start(t, server.redirect_to_https(8443))
 	defer server_stop(other)
 	resp = roundtrip(other, "GET /x HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
 	testing.expectf(t, strings.contains(resp, "location: https://example.com:8443/x\r\n"), "%q", resp)

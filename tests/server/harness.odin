@@ -5,7 +5,6 @@ import "base:runtime"
 
 import "core:bytes"
 import "core:debug/trace"
-import "core:io"
 import "core:log"
 import "core:mem"
 import "core:net"
@@ -18,11 +17,12 @@ import "core:time"
 import http "../.."
 // The TLS engine, for the HTTPS, https:// and wss:// tests.
 import _ "../../openssl"
+import server "../../server"
 
 Test_Server :: struct {
-	server:  http.Server,
-	handler: http.Handler,
-	opts:    http.Server_Opts,
+	srv:     server.Server,
+	handler: server.Handler,
+	opts:    server.Server_Opts,
 	port:    int,
 	ready:   sync.Sema,
 	thread:  ^thread.Thread,
@@ -59,7 +59,7 @@ tcp_accept :: proc(sock: net.TCP_Socket) -> (conn: net.TCP_Socket, source: net.E
 }
 
 // Starts a server (single-threaded by default) on 127.0.0.1 with an OS-assigned port.
-server_start :: proc(t: ^testing.T, handler: http.Handler, opts := http.Default_Server_Opts, threads := 1) -> ^Test_Server {
+server_start :: proc(t: ^testing.T, handler: server.Handler, opts := server.Default_Server_Opts, threads := 1) -> ^Test_Server {
 	ts := new(Test_Server)
 	ts.handler = handler
 	ts.opts = opts
@@ -70,15 +70,15 @@ server_start :: proc(t: ^testing.T, handler: http.Handler, opts := http.Default_
 			// Inherited by the server threads: a failed assertion prints a back trace and aborts.
 			context.assertion_failure_proc = trace_assertion_proc
 		}
-		err := http.listen(&ts.server, {address = net.IP4_Loopback, port = 0}, ts.opts)
+		err := server.listen(&ts.srv, {address = net.IP4_Loopback, port = 0}, ts.opts)
 		if err != nil {
 			sync.sema_post(&ts.ready)
 			return
 		}
-		ep, _ := net.bound_endpoint(ts.server.tcp_sock)
+		ep, _ := net.bound_endpoint(ts.srv.tcp_sock)
 		ts.port = ep.port
 		sync.sema_post(&ts.ready)
-		http.serve(&ts.server, ts.handler)
+		server.serve(&ts.srv, ts.handler)
 	}, context)
 
 	sync.sema_wait(&ts.ready)
@@ -89,7 +89,7 @@ server_start :: proc(t: ^testing.T, handler: http.Handler, opts := http.Default_
 server_stop :: proc(ts: ^Test_Server) {
 	// A server that failed to listen never ran, there is nothing to shut down.
 	if ts.port != 0 {
-		http.server_shutdown(&ts.server)
+		server.server_shutdown(&ts.srv)
 	}
 	thread.join(ts.thread)
 	thread.destroy(ts.thread)
@@ -149,35 +149,35 @@ index :: proc(s, sub: string) -> int {
 // Handler used by most tests:
 //   /echo  reads the body (1 MiB limit) and responds "got N bytes".
 //   other  responds "hello" without touching the body.
-echo_handler :: proc() -> http.Handler {
-	return http.handler(proc(req: ^http.Request, res: ^http.Response) {
+echo_handler :: proc() -> server.Handler {
+	return server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		if len(req.url.path) >= 5 && req.url.path[:5] == "/echo" {
-			http.body(req, 1 << 20, res, proc(res: rawptr, body: http.Body, err: http.Body_Error) {
-				res := (^http.Response)(res)
+			server.body(req, 1 << 20, res, proc(res: rawptr, body: server.Body, err: server.Body_Error) {
+				res := (^server.Response)(res)
 				if err != nil {
-					http.respond(res, http.body_error_status(err))
+					server.respond(res, server.body_error_status(err))
 					return
 				}
 				buf: [32]byte
-				http.respond_plain(res, fmt_bytes(buf[:], len(body)))
+				server.respond_plain(res, fmt_bytes(buf[:], len(body)))
 			})
 			return
 		}
 		if req.url.path == "/trailer" {
-			Pair :: struct { req: ^http.Request, res: ^http.Response }
+			Pair :: struct { req: ^server.Request, res: ^server.Response }
 			pair := new(Pair, context.temp_allocator)
 			pair^ = {req, res}
-			http.body(req, -1, pair, proc(pair: rawptr, body: http.Body, err: http.Body_Error) {
+			server.body(req, -1, pair, proc(pair: rawptr, body: server.Body, err: server.Body_Error) {
 				pair := (^Pair)(pair)
 				req, res := pair.req, pair.res
 				if err != nil {
-					http.respond(res, http.body_error_status(err))
+					server.respond(res, server.body_error_status(err))
 					return
 				}
 				t, has_t := http.headers_get(req.trailers, "x-t")
 				_, has_h := http.headers_get(req.headers, "x-t")
 				_, has_host_trailer := http.headers_get(req.trailers, "host")
-				http.respond_plain(res, strings.concatenate({
+				server.respond_plain(res, strings.concatenate({
 					"trailer=", t if has_t else "<none>",
 					" header=", "yes" if has_h else "no",
 					" host-trailer=", "yes" if has_host_trailer else "no",
@@ -187,14 +187,12 @@ echo_handler :: proc() -> http.Handler {
 			return
 		}
 		if req.url.path == "/stream" {
-			res.status = .OK
-			rw: http.Response_Writer
-			w := http.response_writer_init(&rw, res, nil)
-			io.write_string(w, "streamed body")
-			io.close(w)
+			s := server.response_stream(res, .OK)
+			_ = server.response_stream_write_string(s, "streamed body")
+			server.response_stream_end(s)
 			return
 		}
-		http.respond_plain(res, "hello")
+		server.respond_plain(res, "hello")
 	})
 }
 

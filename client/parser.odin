@@ -117,6 +117,10 @@ parser_feed :: proc(p: ^Parser, data: []byte) -> (consumed: int, err: Error) {
 			}
 			raw := data[pos:pos + nl]
 			pos += nl + 1
+			#partial switch p.state {
+			case .Chunk_Size, .Chunk_Data_End:
+				if len(raw) > MAX_CHUNK_LINE { return pos, .Invalid_Response }
+			}
 			// CRLF, or a bare LF (RFC 9112 2.2).
 			line := string(raw[:len(raw) - 1] if len(raw) > 0 && raw[len(raw) - 1] == '\r' else raw)
 			parse_line(p, line, nl + 1) or_return
@@ -269,10 +273,10 @@ add_field :: proc(p: ^Parser, line: string, trailer: bool) -> Error {
 	}
 
 	h := &p.trailers if trailer else &p.headers
-	if prev, has := http.headers_get_unsafe(h^, lower); has {
-		http.headers_set_unsafe(h, lower, strings.concatenate({prev, ", ", value}, p.arena))
+	if prev, has := http.headers_get_lower(h^, lower); has {
+		http.headers_set_lower(h, lower, strings.concatenate({prev, ", ", value}, p.arena))
 	} else {
-		http.headers_set_unsafe(h, lower, strings.clone(value, p.arena))
+		http.headers_set_lower(h, lower, strings.clone(value, p.arena))
 	}
 	return .None
 }
@@ -283,12 +287,12 @@ add_field :: proc(p: ^Parser, line: string, trailer: bool) -> Error {
 headers_done :: proc(p: ^Parser) -> Error {
 	body_framing(p) or_return
 	if p.status >= 200 && p.state != .Done && p.auto_decompress {
-		if ce, has := http.headers_get_unsafe(p.headers, "content-encoding"); has {
+		if ce, has := http.headers_get_lower(p.headers, "content-encoding"); has {
 			if enc := parse_content_encoding(ce); enc != .None {
 				if !decompress_init(&p.decompressor, enc) { return .Invalid_Response }
 				// The decoded body no longer matches the wire Content-Encoding or Content-Length.
-				http.headers_delete_unsafe(&p.headers, "content-encoding")
-				http.headers_delete_unsafe(&p.headers, "content-length")
+				http.headers_delete_lower(&p.headers, "content-encoding")
+				http.headers_delete_lower(&p.headers, "content-length")
 			}
 		}
 	}
@@ -310,19 +314,19 @@ body_framing :: proc(p: ^Parser) -> Error {
 		return .None
 	}
 
-	if p.head_request || p.status == 204 || p.status == 304 {
+	if p.head_request || p.status == 204 || p.status == 205 || p.status == 304 {
 		p.state = .Done
 		return .None
 	}
 
-	if te, has := http.headers_get_unsafe(p.headers, "transfer-encoding"); has {
+	if te, has := http.headers_get_lower(p.headers, "transfer-encoding"); has {
 		// We don't ask for any coding (no TE or Accept-Encoding), so only plain chunked is expected.
 		if http.parse_transfer_encoding(te) != .Chunked { return .Unsupported_Encoding }
 		p.state = .Chunk_Size
 		return .None
 	}
 
-	if cl, has := http.headers_get_unsafe(p.headers, "content-length"); has {
+	if cl, has := http.headers_get_lower(p.headers, "content-length"); has {
 		n, ok := http.parse_content_length(cl)
 		if !ok { return .Invalid_Response }
 		if p.on_body == nil && n > p.max_body_size { return .Response_Too_Large }

@@ -32,6 +32,13 @@ import "core:time"
 
 import http ".."
 
+/*
+Called before following a redirect. `status` is the 3xx response's status, `from_url` the URL
+requested and `to_url` the resolved target, `hop` the redirect number (1 for the first redirect).
+Returning false stops following and delivers the 3xx response to the caller.
+*/
+Redirect_Callback :: #type proc(status: http.Status, from_url, to_url: string, hop: int, user_data: rawptr) -> bool
+
 Opts :: struct {
 	// Establishing the TCP connection, defaults to 10s.
 	connect_timeout: time.Duration,
@@ -66,6 +73,28 @@ Opts :: struct {
 	// `Accept-Encoding` or `Range`, or the method is HEAD) and transparently decompresses matching
 	// responses. Set true to disable this.
 	disable_compression: bool,
+
+	// Cancellation token: cancelling it aborts this request with `.Cancelled`.
+	cancel: ^Cancel_Token,
+	// Stores response cookies and sends matching cookies on requests (including redirect hops).
+	jar:    ^Cookie_Jar,
+	// An http:// proxy URL, e.g. "http://127.0.0.1:8888" or "http://user:pass@proxy:8888".
+	// http:// targets use absolute-form requests through the proxy, https:// targets use CONNECT.
+	proxy:    string,
+	// Comma-separated hosts, domains, IPs, CIDRs or `*` that bypass `proxy`.
+	no_proxy: string,
+
+	// Retries for idempotent requests on transient network errors and 429/502/503/504 responses.
+	// Defaults to 0 (no retries; a stale pooled connection is still retried once as before).
+	max_retries:   int,
+	// Base delay for exponential backoff between retries, defaults to 100ms. `Retry-After` on 429
+	// (numeric seconds) overrides it when present, capped by the remaining request `timeout`.
+	retry_backoff: time.Duration,
+
+	// Called before following a redirect. When nil, https:// -> http:// downgrades are refused
+	// with `.Insecure_Redirect`.
+	on_redirect:           Redirect_Callback,
+	on_redirect_user_data: rawptr,
 }
 
 Default_Opts :: Opts{
@@ -77,6 +106,7 @@ Default_Opts :: Opts{
 	idle_timeout    = 30 * time.Second,
 	max_idle_per_host = 4,
 	max_redirects   = 10,
+	retry_backoff   = 100 * time.Millisecond,
 }
 
 Error :: enum u8 {
@@ -117,6 +147,8 @@ Error :: enum u8 {
 	Body_Source_Failed,
 	// Followed more than `Opts.max_redirects` redirects.
 	Too_Many_Redirects,
+	// A redirect would downgrade https:// to http:// (and no `Opts.on_redirect` allowed it).
+	Insecure_Redirect,
 }
 
 Request :: struct {
@@ -211,30 +243,40 @@ file_source_destroy :: proc(fs: ^File_Source) {
 
 // Initializes the request with sane defaults using the given allocator.
 request_init :: proc(r: ^Request, method := http.Method.Get, allocator := context.allocator) {
+	r^ = {}
 	r.method = method
 	http.headers_init(&r.headers, allocator)
 	r.cookies = make([dynamic]http.Cookie, allocator)
 	bytes.buffer_init_allocator(&r.body, 0, 0, allocator)
 }
 
-// Destroys the request.
+// Destroys the request (idempotent: safe to call twice, or to follow with `request_init`).
 // Header keys and values that the user added will have to be deleted by the user.
 // Same with any strings inside the cookies.
 request_destroy :: proc(r: ^Request) {
+	if r == nil { return }
 	delete(r.headers._kv)
 	delete(r.cookies)
 	bytes.buffer_destroy(&r.body)
 	if r._file != nil { file_source_destroy(r._file) }
-	r._file = nil
+	r^ = {}
 }
 
 // Sets the body to `v` as JSON (and the method to POST if it was GET).
 with_json :: proc(r: ^Request, v: any, opt: json.Marshal_Options = {}) -> json.Marshal_Error {
+	allocator := r.body.buf.allocator
+	if allocator.procedure == nil { allocator = context.allocator }
+	tmp: bytes.Buffer
+	bytes.buffer_init_allocator(&tmp, 0, 0, allocator)
+	stream := bytes.buffer_to_stream(&tmp)
+	if err := json.marshal_to_writer(io.to_writer(stream), v, opt); err != nil {
+		bytes.buffer_destroy(&tmp)
+		return err
+	}
+	bytes.buffer_destroy(&r.body)
+	r.body = tmp
 	if r.method == .Get { r.method = .Post }
 	http.headers_set_content_type(&r.headers, http.mime_to_content_type(.Json))
-
-	stream := bytes.buffer_to_stream(&r.body)
-	json.marshal_to_writer(io.to_writer(stream), v, opt) or_return
 	return nil
 }
 
@@ -360,6 +402,8 @@ with_defaults :: proc(opts: Opts) -> Opts {
 	if o.idle_timeout <= 0    { o.idle_timeout    = Default_Opts.idle_timeout }
 	if o.max_idle_per_host <= 0 { o.max_idle_per_host = Default_Opts.max_idle_per_host }
 	if o.max_redirects == 0   { o.max_redirects   = Default_Opts.max_redirects }
+	if o.max_retries < 0      { o.max_retries      = 0 }
+	if o.retry_backoff <= 0   { o.retry_backoff    = Default_Opts.retry_backoff }
 	return o
 }
 
@@ -386,12 +430,32 @@ body (unless it comes from `source`). Header names must be tokens and values fie
 escaped, an invalid request is refused.
 */
 format_request :: proc(req: ^Request, t: Target, keep_alive := false, allocator := context.allocator, accept_encoding := false) -> (out: []byte, err: Error) {
+	return format_request_with(req, t, nil, keep_alive, allocator, accept_encoding)
+}
+
+@(private)
+format_request_with :: proc(
+	req: ^Request,
+	t: Target,
+	jar_cookies: []http.Cookie,
+	keep_alive := false,
+	allocator := context.allocator,
+	accept_encoding := false,
+	absolute_target := false,
+	proxy_auth := "",
+) -> (out: []byte, err: Error) {
 	sb := strings.builder_make(0, bytes.buffer_length(&req.body) + 256, allocator)
 	defer if err != nil { strings.builder_destroy(&sb) }
 
 	strings.write_string(&sb, http.method_string(req.method))
 	strings.write_byte(&sb, ' ')
-	strings.write_string(&sb, t.target)
+	if absolute_target {
+		strings.write_string(&sb, "https://" if t.tls else "http://")
+		strings.write_string(&sb, t.host_header)
+		strings.write_string(&sb, t.target)
+	} else {
+		strings.write_string(&sb, t.target)
+	}
 	strings.write_string(&sb, " HTTP/1.1\r\n")
 
 	for name, value in req.headers._kv {
@@ -401,19 +465,25 @@ format_request :: proc(req: ^Request, t: Target, keep_alive := false, allocator 
 		}
 	}
 
-	if !http.headers_has_unsafe(req.headers, "host") {
+	if !http.headers_has_lower(req.headers, "host") {
 		strings.write_string(&sb, "host: ")
 		strings.write_string(&sb, t.host_header)
 		strings.write_string(&sb, "\r\n")
 	}
-	if !http.headers_has_unsafe(req.headers, "user-agent") {
+	if !http.headers_has_lower(req.headers, "user-agent") {
 		strings.write_string(&sb, "user-agent: odin-http\r\n")
 	}
-	if !http.headers_has_unsafe(req.headers, "accept") {
+	if !http.headers_has_lower(req.headers, "accept") {
 		strings.write_string(&sb, "accept: */*\r\n")
 	}
 	if accept_encoding {
 		strings.write_string(&sb, "accept-encoding: gzip, deflate\r\n")
+	}
+	if proxy_auth != "" {
+		if !http.is_field_value(proxy_auth) { return nil, .Invalid_Request }
+		strings.write_string(&sb, "proxy-authorization: ")
+		strings.write_string(&sb, proxy_auth)
+		strings.write_string(&sb, "\r\n")
 	}
 	if !keep_alive { strings.write_string(&sb, "connection: close\r\n") }
 
@@ -440,17 +510,37 @@ format_request :: proc(req: ^Request, t: Target, keep_alive := false, allocator 
 		strings.write_string(&sb, "\r\n")
 	}
 
-	if len(req.cookies) > 0 {
-		strings.write_string(&sb, "cookie: ")
-		for cookie, i in req.cookies {
-			if !http.cookie_valid(cookie) { return nil, .Invalid_Request }
-			if i > 0 { strings.write_string(&sb, "; ") }
-			strings.write_string(&sb, cookie.name)
-			strings.write_byte(&sb, '=')
-			strings.write_string(&sb, cookie.value)
+	has_cookie := false
+	for cookie in req.cookies {
+		if !http.cookie_valid(cookie) { return nil, .Invalid_Request }
+		if !has_cookie {
+			strings.write_string(&sb, "cookie: ")
+			has_cookie = true
+		} else {
+			strings.write_string(&sb, "; ")
 		}
-		strings.write_string(&sb, "\r\n")
+		strings.write_string(&sb, cookie.name)
+		strings.write_byte(&sb, '=')
+		strings.write_string(&sb, cookie.value)
 	}
+	for cookie in jar_cookies {
+		dup := false
+		for explicit in req.cookies {
+			if explicit.name == cookie.name { dup = true; break }
+		}
+		if dup { continue }
+		if !http.cookie_valid(cookie) { return nil, .Invalid_Request }
+		if !has_cookie {
+			strings.write_string(&sb, "cookie: ")
+			has_cookie = true
+		} else {
+			strings.write_string(&sb, "; ")
+		}
+		strings.write_string(&sb, cookie.name)
+		strings.write_byte(&sb, '=')
+		strings.write_string(&sb, cookie.value)
+	}
+	if has_cookie { strings.write_string(&sb, "\r\n") }
 
 	strings.write_string(&sb, "\r\n")
 	strings.write_bytes(&sb, bytes.buffer_to_bytes(&req.body))

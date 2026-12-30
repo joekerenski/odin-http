@@ -5,15 +5,16 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 
-import http "../.."
+import server "../../server"
+import middleware "../../middleware"
 
 @(test)
 rate_limit_rules :: proc(t: ^testing.T) {
-	ok_handler := http.handler(proc(_: ^http.Request, res: ^http.Response) { http.respond_plain(res, "ok") })
-	opts := http.Rate_Limit_Opts{window = 5 * time.Second, max = 2, max_clients = 3, trusted_proxies = 1}
-	data: http.Rate_Limit_Data
-	limited := http.rate_limit(&data, &ok_handler, &opts)
-	defer http.rate_limit_destroy(&data)
+	ok_handler := server.handler(proc(_: ^server.Request, res: ^server.Response) { server.respond_plain(res, "ok") })
+	opts := middleware.Rate_Limit_Opts{window = 5 * time.Second, max = 2, max_clients = 3, trusted_proxies = 1}
+	data: middleware.Rate_Limit_Data
+	limited := middleware.rate_limit(&data, &ok_handler, &opts)
+	defer middleware.rate_limit_destroy(&data)
 
 	ts := server_start(t, limited)
 	defer server_stop(ts)

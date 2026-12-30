@@ -22,6 +22,10 @@ ENGINE := http.TLS_Engine{
 	buffered       = engine_buffered,
 	error_string   = engine_error_string,
 	verify_error   = engine_verify_error,
+
+	server_context_ex = engine_server_context_ex,
+	client_context_ex = engine_client_context_ex,
+	alpn_protocol     = engine_alpn_protocol,
 }
 
 @(private, init)
@@ -44,6 +48,19 @@ engine_client_context :: proc(ca_file: string) -> (http.TLS_Context, string) {
 	ERR_clear_error()
 	ctx := client_ctx(ca_file)
 	if ctx == nil { return nil, error_string() }
+	return http.TLS_Context(ctx), ""
+}
+
+@(private="file")
+engine_server_context_ex :: proc(cfg: http.TLS_Server_Config) -> (http.TLS_Context, string) {
+	ctx, why := server_ctx_ex(cfg)
+	return http.TLS_Context(ctx), why
+}
+
+@(private="file")
+engine_client_context_ex :: proc(cfg: http.TLS_Client_Config) -> (http.TLS_Context, string) {
+	ctx, why := client_ctx_ex(cfg)
+	if ctx == nil { return nil, why }
 	return http.TLS_Context(ctx), ""
 }
 
@@ -75,9 +92,10 @@ engine_session_free :: proc(s: http.TLS_Session) {
 engine_feed :: proc(s: http.TLS_Session, ciphertext: []byte) {
 	// Memory BIOs grow as needed: everything is taken.
 	for rest := ciphertext; len(rest) > 0; {
-		n := BIO_write(SSL_get_rbio(ssl_of(s)), raw_data(rest), i32(min(len(rest), int(max(i32)))))
-		if n <= 0 { return }
-		rest = rest[n:]
+		chunk := min(len(rest), int(max(i32)))
+		n := BIO_write(SSL_get_rbio(ssl_of(s)), raw_data(rest), i32(chunk))
+		if n <= 0 || int(n) > chunk { return }
+		rest = rest[int(n):]
 	}
 }
 
@@ -129,10 +147,30 @@ engine_write :: proc(s: http.TLS_Session, buf: []byte) -> http.TLS_Result {
 	ssl := ssl_of(s)
 	ERR_clear_error()
 	// Memory BIOs grow as needed, so all of it is taken unless it fails.
+	want_write_retries := 0
 	for rest := buf; len(rest) > 0; {
-		r := SSL_write(ssl, raw_data(rest), i32(min(len(rest), int(max(i32)))))
-		if r <= 0 { return .Failed }
-		rest = rest[r:]
+		chunk := min(len(rest), int(max(i32)))
+		r := SSL_write(ssl, raw_data(rest), i32(chunk))
+		if r > 0 {
+			if int(r) > chunk { return .Failed }
+			rest = rest[int(r):]
+			want_write_retries = 0
+			continue
+		}
+		switch SSL_get_error(ssl, r) {
+		case SSL_ERROR_WANT_WRITE:
+			// A memory BIO never blocks; retry a bounded number of times after clearing errors.
+			want_write_retries += 1
+			if want_write_retries > 8 { return .Failed }
+			ERR_clear_error()
+			continue
+		case SSL_ERROR_WANT_READ:
+			return .Want_Read
+		case SSL_ERROR_ZERO_RETURN:
+			return .Closed
+		case:
+			return .Failed
+		}
 	}
 	return .Ok
 }
@@ -157,4 +195,9 @@ engine_error_string :: proc() -> string {
 @(private="file")
 engine_verify_error :: proc(s: http.TLS_Session) -> string {
 	return verify_error(ssl_of(s))
+}
+
+@(private="file")
+engine_alpn_protocol :: proc(s: http.TLS_Session) -> string {
+	return alpn_selected(ssl_of(s))
 }

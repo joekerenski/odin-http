@@ -1,5 +1,5 @@
-// Benchmark server. Builds against any version of the library (no router, only APIs that exist
-// upstream too), so numbers can be compared across versions:
+// Benchmark server. Built against the v2 split packages; bench/http.sh copies the library into a
+// collection as `lib:http` (with its subpackages at `lib:http/<pkg>`):
 //
 //	odin build bench/server -o:speed -collection:lib=<path containing the http package dir>
 package bench_server
@@ -12,6 +12,8 @@ import "core:strconv"
 import "core:strings"
 
 import http "lib:http"
+import server "lib:http/server"
+import static_files "lib:http/static"
 // The TLS engine, for -define:TLS_CERT=... runs.
 import _ "lib:http/openssl"
 
@@ -31,39 +33,39 @@ main :: proc() {
 	port := 8081
 	if len(os.args) > 1 { port, _ = strconv.parse_int(os.args[1]) }
 
-	s: http.Server
-	handler := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	s: server.Server
+	handler := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		switch req.url.path {
 		case "/plain":
-			http.respond_plain(res, "Hello, World!")
+			server.respond_plain(res, "Hello, World!")
 		case "/json":
 			res.status = .OK
 			http.headers_set_content_type(&res.headers, "application/json")
-			http.body_set(res, `{"message":"Hello, World!"}`)
-			http.respond(res)
+			server.body_set(res, `{"message":"Hello, World!"}`)
+			server.respond(res)
 		case "/big":
-			http.respond_plain(res, BIG)
+			server.respond_plain(res, BIG)
 		case "/echo":
-			http.body(req, -1, res, proc(res: rawptr, body: http.Body, err: http.Body_Error) {
-				res := (^http.Response)(res)
+			server.body(req, -1, res, proc(res: rawptr, body: server.Body, err: server.Body_Error) {
+				res := (^server.Response)(res)
 				if err != nil {
-					http.respond(res, http.body_error_status(err))
+					server.respond(res, server.body_error_status(err))
 					return
 				}
-				http.respond_plain(res, body)
+				server.respond_plain(res, body)
 			})
 		case:
 			if strings.has_prefix(req.url.path, "/static/") {
-				http.respond_dir(res, "/static", "bench/static", req.url.path)
+				static_files.serve_dir(res, "/static", "bench/static", req.url.raw)
 				return
 			}
-			http.respond(res, http.Status.Not_Found)
+			server.respond(res, http.Status.Not_Found)
 		}
 	})
 
-	opts := http.Default_Server_Opts
+	opts := server.Default_Server_Opts
 	when THREADS > 0 { opts.thread_count = THREADS }
-	when TLS_CERT != "" { opts.tls = http.TLS_Opts{cert_file = TLS_CERT, key_file = TLS_KEY} }
+	when TLS_CERT != "" { opts.tls = server.TLS_Opts{cert_file = TLS_CERT, key_file = TLS_KEY} }
 	when #config(NO_TIMEOUTS, false) {
 		opts.idle_timeout      = -1
 		opts.header_timeout    = -1
@@ -71,6 +73,6 @@ main :: proc() {
 		opts.write_timeout     = -1
 	}
 
-	http.server_shutdown_on_interrupt(&s)
-	fmt.println(http.listen_and_serve(&s, handler, net.Endpoint{address = net.IP4_Loopback, port = port}, opts))
+	server.server_shutdown_on_interrupt(&s)
+	fmt.println(server.listen_and_serve(&s, handler, net.Endpoint{address = net.IP4_Loopback, port = port}, opts))
 }

@@ -75,8 +75,9 @@ parse_header :: proc "contextless" (buf: []byte, require_mask: bool, allowed_rsv
 	case 127:
 		if len(buf) < n + 8 { return {}, 0, .Need_More }
 		v, _ := endian.get_u64(buf[n:], .Big)
-		// The most significant bit must be 0, and the minimal encoding must be used.
-		if v >> 63 != 0 || v <= 0xFFFF { return {}, 0, .Protocol_Error }
+		// The most significant bit must be 0, the minimal encoding must be used, and the length
+		// must fit in an `int`.
+		if v >> 63 != 0 || v <= 0xFFFF || v > u64(max(int)) { return {}, 0, .Protocol_Error }
 		h.payload_len = int(v)
 		n += 8
 	case:
@@ -121,20 +122,53 @@ write_header :: proc "contextless" (buf: []byte, fin: bool, opcode: Opcode, payl
 }
 
 // XORs `data` with the mask, `offset` is the position of data[0] within the frame's payload
-// (so a payload can be unmasked in pieces).
+// (so a payload can be unmasked in pieces). Bulk work runs 16 bytes at a time with SIMD, then
+// 8 bytes at a time, then the tail.
 apply_mask :: proc "contextless" (data: []byte, mask: [4]byte, offset := 0) {
 	// Rotate the key so that key[0] lines up with data[0].
-	k: [8]byte
-	for i in 0 ..< 8 { k[i] = mask[(offset + i) & 3] }
-	k64 := transmute(u64)k
+	k: [16]byte
+	for i in 0 ..< 16 { k[i] = mask[(offset + i) & 3] }
+	k16 := transmute(#simd[16]u8)k
+	k64 := intrinsics.unaligned_load((^u64)(&k[0]))
 
 	i := 0
-	for ; i + 8 <= len(data); i += 8 {
+	for ; i + 16 <= len(data); i += 16 {
+		p := (^#simd[16]u8)(&data[i])
+		intrinsics.unaligned_store(p, intrinsics.unaligned_load(p) ~ k16)
+	}
+	if i + 8 <= len(data) {
 		p := (^u64)(&data[i])
 		intrinsics.unaligned_store(p, intrinsics.unaligned_load(p) ~ k64)
+		i += 8
 	}
 	for ; i < len(data); i += 1 {
-		data[i] ~= k[i & 7]
+		data[i] ~= mask[(offset + i) & 3]
+	}
+}
+
+// Copies `min(len(dst), len(src))` bytes from `src` to `dst`, XORing each with `mask` on the way,
+// so an outgoing client frame is masked in one pass. `dst` and `src` may be the same slice.
+copy_and_mask :: proc "contextless" (dst, src: []byte, mask: [4]byte) {
+	n := min(len(dst), len(src))
+	k: [16]byte
+	for i in 0 ..< 16 { k[i] = mask[i & 3] }
+	k16 := transmute(#simd[16]u8)k
+	k64 := intrinsics.unaligned_load((^u64)(&k[0]))
+
+	i := 0
+	for ; i + 16 <= n; i += 16 {
+		s := (^#simd[16]u8)(&src[i])
+		d := (^#simd[16]u8)(&dst[i])
+		intrinsics.unaligned_store(d, intrinsics.unaligned_load(s) ~ k16)
+	}
+	if i + 8 <= n {
+		s := (^u64)(&src[i])
+		d := (^u64)(&dst[i])
+		intrinsics.unaligned_store(d, intrinsics.unaligned_load(s) ~ k64)
+		i += 8
+	}
+	for ; i < n; i += 1 {
+		dst[i] = src[i] ~ mask[i & 3]
 	}
 }
 

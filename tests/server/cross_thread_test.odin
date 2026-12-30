@@ -10,7 +10,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-import http "../.."
+import server "../../server"
 
 // Requests handed over by `deferred_handler`, answered by the test's threads.
 Pending :: struct {
@@ -20,7 +20,7 @@ Pending :: struct {
 }
 
 Deferred :: struct {
-	handle: http.Response_Handle,
+	handle: server.Response_Handle,
 	path:   string, // Heap allocated, see `deferred_free`.
 }
 
@@ -49,10 +49,10 @@ pending_pop :: proc(p: ^Pending, wait: time.Duration) -> (d: Deferred, ok: bool)
 }
 
 // Takes a handle and returns without responding.
-deferred_handler :: proc(p: ^Pending) -> http.Handler {
-	return {user_data = p, handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
+deferred_handler :: proc(p: ^Pending) -> server.Handler {
+	return {user_data = p, handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
 		p := (^Pending)(h.user_data)
-		d := Deferred{handle = http.response_handle(res), path = strings.clone(req.url.path, runtime.heap_allocator())}
+		d := Deferred{handle = server.response_handle(res), path = strings.clone(req.url.path, runtime.heap_allocator())}
 		{
 			sync.guard(&p.mu)
 			append(&p.items, d)
@@ -61,8 +61,8 @@ deferred_handler :: proc(p: ^Pending) -> http.Handler {
 	}}
 }
 
-respond_text :: proc(h: http.Response_Handle, text: string) -> bool {
-	return http.respond_from_any_thread(h, .OK, transmute([]byte)text, "text/plain")
+respond_text :: proc(h: server.Response_Handle, text: string) -> bool {
+	return server.respond_from_any_thread(h, .OK, transmute([]byte)text, "text/plain")
 }
 
 @(test)
@@ -263,7 +263,7 @@ raw_send_and_answer :: proc(t: ^testing.T, ts: ^Test_Server, p: ^Pending, path: 
 	testing.expectf(t, status_of(resp) == 200, "want 200, got %q", resp, loc = loc)
 }
 
-// The editor's shape: the body is read first (`http.body`), the handle taken in its callback, and the
+// The editor's shape: the body is read first (`server.body`), the handle taken in its callback, and the
 // answer is large (a screenshot), followed by another request on the connection.
 @(test)
 cross_thread_respond_from_body_callback_large :: proc(t: ^testing.T) {
@@ -271,17 +271,17 @@ cross_thread_respond_from_body_callback_large :: proc(t: ^testing.T) {
 
 	p := pending_make()
 	defer pending_destroy(p)
-	h := http.Handler{user_data = p, handle = proc(h: ^http.Handler, req: ^http.Request, res: ^http.Response) {
-		Ctx :: struct { p: ^Pending, req: ^http.Request, res: ^http.Response }
+	h := server.Handler{user_data = p, handle = proc(h: ^server.Handler, req: ^server.Request, res: ^server.Response) {
+		Ctx :: struct { p: ^Pending, req: ^server.Request, res: ^server.Response }
 		ctx := new(Ctx, context.temp_allocator)
 		ctx^ = {(^Pending)(h.user_data), req, res}
-		http.body(req, 1 << 20, ctx, proc(ctx: rawptr, body: http.Body, err: http.Body_Error) {
+		server.body(req, 1 << 20, ctx, proc(ctx: rawptr, body: server.Body, err: server.Body_Error) {
 			ctx := (^Ctx)(ctx)
 			if err != nil {
-				http.respond(ctx.res, http.body_error_status(err))
+				server.respond(ctx.res, server.body_error_status(err))
 				return
 			}
-			d := Deferred{handle = http.response_handle(ctx.res), path = strings.clone(string(body), runtime.heap_allocator())}
+			d := Deferred{handle = server.response_handle(ctx.res), path = strings.clone(string(body), runtime.heap_allocator())}
 			{
 				sync.guard(&ctx.p.mu)
 				append(&ctx.p.items, d)
@@ -307,7 +307,7 @@ cross_thread_respond_from_body_callback_large :: proc(t: ^testing.T) {
 		testing.expectf(t, d.path == cmd, "body not handed over: %q", d.path)
 		deferred_free(d)
 
-		testing.expect(t, http.respond_from_any_thread(d.handle, .OK, big, "image/png"), "not queued")
+		testing.expect(t, server.respond_from_any_thread(d.handle, .OK, big, "image/png"), "not queued")
 		resp, closed := raw_recv(c, 500 * time.Millisecond, runtime.heap_allocator())
 		defer delete(resp, runtime.heap_allocator())
 		testing.expectf(t, status_of(resp) == 200, "round %d: want 200, got %q", round, resp[:min(len(resp), 200)])

@@ -100,8 +100,8 @@ parser_gzip_and_deflate :: proc(t: ^testing.T) {
 
 			testing.expectf(t, err == nil, "%s split=%v: err=%v", ec.name, split, err)
 			testing.expectf(t, string(p.body[:]) == plain, "%s split=%v: len=%d want=%d", ec.name, split, len(p.body), len(plain))
-			testing.expectf(t, !http.headers_has_unsafe(p.headers, "content-encoding"), "%s: content-encoding should be stripped", ec.name)
-			testing.expectf(t, !http.headers_has_unsafe(p.headers, "content-length"), "%s: content-length should be stripped", ec.name)
+			testing.expectf(t, !http.headers_has(p.headers, "content-encoding"), "%s: content-encoding should be stripped", ec.name)
+			testing.expectf(t, !http.headers_has(p.headers, "content-length"), "%s: content-length should be stripped", ec.name)
 
 			delete(buf)
 			client.parser_destroy(&p)

@@ -66,7 +66,7 @@ content_length_body :: proc(t: ^testing.T) {
 	each_split(t, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: 1\r\nX-A: 2\r\n\r\nhelloEXTRA", proc(t: ^testing.T, p: ^Parsed, split: u64) {
 		testing.expectf(t, p.err == nil && p.parser.status == 200, "split %v: %v %v", split, p.err, p.parser.status)
 		testing.expectf(t, string(p.parser.body[:]) == "hello", "split %v: body %q", split, string(p.parser.body[:]))
-		testing.expect_value(t, http.headers_get_unsafe(p.parser.headers, "x-a"), "1, 2")
+		testing.expect_value(t, http.headers_get(p.parser.headers, "x-a"), "1, 2")
 	})
 }
 
@@ -76,8 +76,8 @@ chunked_body_with_trailers :: proc(t: ^testing.T) {
 	each_split(t, input, proc(t: ^testing.T, p: ^Parsed, split: u64) {
 		testing.expectf(t, p.err == nil, "split %v: %v", split, p.err)
 		testing.expectf(t, string(p.parser.body[:]) == "hello world", "split %v: body %q", split, string(p.parser.body[:]))
-		testing.expect_value(t, http.headers_get_unsafe(p.parser.trailers, "x-checksum"), "abc")
-		testing.expect(t, !http.headers_has_unsafe(p.parser.headers, "x-checksum"))
+		testing.expect_value(t, http.headers_get(p.parser.trailers, "x-checksum"), "abc")
+		testing.expect(t, !http.headers_has(p.parser.headers, "x-checksum"))
 	})
 }
 
@@ -106,7 +106,7 @@ interim_responses_skipped :: proc(t: ^testing.T) {
 	input := "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\nSet-Cookie: early=1\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok"
 	each_split(t, input, proc(t: ^testing.T, p: ^Parsed, split: u64) {
 		testing.expectf(t, p.err == nil && p.parser.status == 201 && string(p.parser.body[:]) == "ok", "split %v: %v %v", split, p.err, p.parser.status)
-		testing.expect(t, !http.headers_has_unsafe(p.parser.headers, "link"))
+		testing.expect(t, !http.headers_has(p.parser.headers, "link"))
 		testing.expect_value(t, len(p.parser.cookies), 0)
 	})
 

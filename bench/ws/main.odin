@@ -22,6 +22,7 @@ import "core:thread"
 import "core:time"
 
 import http "../.."
+import server "../../server"
 import ws "../../websocket"
 
 main :: proc() {
@@ -62,8 +63,8 @@ subs_small := Subs{size = 64}
 subs_big   := Subs{size = 4096}
 
 serve :: proc(port: int) {
-	s: http.Server
-	handler := http.handler(proc(req: ^http.Request, res: ^http.Response) {
+	s: server.Server
+	handler := server.handler(proc(req: ^server.Request, res: ^server.Response) {
 		opts := bench_opts()
 		switch req.url.path {
 		case "/echo", "/echoz":
@@ -89,7 +90,7 @@ serve :: proc(port: int) {
 				},
 			})
 		case:
-			http.respond(res, http.Status.Not_Found)
+			server.respond(res, http.Status.Not_Found)
 		}
 	})
 
@@ -115,10 +116,10 @@ serve :: proc(port: int) {
 		})
 	}
 
-	opts := http.Default_Server_Opts
+	opts := server.Default_Server_Opts
 	opts.thread_count = 1
-	http.server_shutdown_on_interrupt(&s)
-	fmt.println(http.listen_and_serve(&s, handler, net.Endpoint{address = net.IP4_Loopback, port = port}, opts))
+	server.server_shutdown_on_interrupt(&s)
+	fmt.println(server.listen_and_serve(&s, handler, net.Endpoint{address = net.IP4_Loopback, port = port}, opts))
 }
 
 // The first 8 bytes of a payload: a monotonic timestamp, for latency.

@@ -6,6 +6,8 @@ import "core:log"
 import "core:strings"
 
 import http "../.."
+import router "../../router"
+import server "../../server"
 
 Hello_Req_Payload :: struct {
 	name: string,
@@ -18,13 +20,13 @@ Hello_Res_Payload :: struct {
 main :: proc() {
 	context.logger = log.create_console_logger()
 
-	s: http.Server
+	s: server.Server
 
-	router: http.Router
-	http.router_init(&router)
+	r: router.Router
+	router.router_init(&r)
 
-	http.route_get(&router, "/", http.handler(proc(req: ^http.Request, res: ^http.Response) {
-			http.respond_html(
+	router.route_get(&r, "/", server.handler(proc(req: ^server.Request, res: ^server.Response) {
+			server.respond_html(
 				res,
 				`
         <html>
@@ -39,41 +41,41 @@ main :: proc() {
 	// https://www.lua.org/pil/20.2.html
 	// They are very similar to regex patterns but a bit more limited, which makes them much easier to implement since Odin does not have a regex implementation.
 
-	http.route_get(&router, "/hello/:name", http.handler(proc(req: ^http.Request, res: ^http.Response) {
-		http.respond_plain(res, strings.concatenate({ "Hello, ", req.url_params[0] }))
-		http.respond(res)
+	router.route_get(&r, "/hello/:name", server.handler(proc(req: ^server.Request, res: ^server.Response) {
+		server.respond_plain(res, strings.concatenate({ "Hello, ", req.url_params[0] }))
+		server.respond(res)
 	}))
 
 	// JSON/body example.
-	http.route_post(&router, "/ping", http.handler(proc(req: ^http.Request, res: ^http.Response) {
-		http.body(
+	router.route_post(&r, "/ping", server.handler(proc(req: ^server.Request, res: ^server.Response) {
+		server.body(
 			req,
 			user_data = res,
-			cb = proc(res: rawptr, body: http.Body, err: http.Body_Error) {
-				res := cast(^http.Response)res
+			cb = proc(res: rawptr, body: server.Body, err: server.Body_Error) {
+				res := cast(^server.Response)res
 
 				if err != nil {
-					http.respond(res, http.body_error_status(err))
+					server.respond(res, server.body_error_status(err))
 					return
 				}
 
 				p: Hello_Req_Payload
 				if err := json.unmarshal_string(body, &p); err != nil {
 					log.infof("invalid ping payload %q: %s", body, err)
-					http.respond(res, http.Status.Unprocessable_Content)
+					server.respond(res, http.Status.Unprocessable_Content)
 					return
 				}
 
-				http.respond_json(res, Hello_Res_Payload{message = fmt.tprintf("Hello %s!", p.name)})
+				server.respond_json(res, Hello_Res_Payload{message = fmt.tprintf("Hello %s!", p.name)})
 			},
 		)
 	}))
 
 	// Custom 404 page.
-	http.route_all(&router, "/*path", http.handler(proc(req: ^http.Request, res: ^http.Response) {
-			http.respond_plain(res, fmt.tprintf("Welcome, could not find the path %q", req.url_params[0]), .Not_Found)
+	router.route_all(&r, "/*path", server.handler(proc(req: ^server.Request, res: ^server.Response) {
+			server.respond_plain(res, fmt.tprintf("Welcome, could not find the path %q", req.url_params[0]), .Not_Found)
 		}))
 
-	handler := http.router_handler(&router)
-	fmt.printf("Server stopped: %s", http.listen_and_serve(&s, handler))
+	handler := router.router_handler(&r)
+	fmt.printf("Server stopped: %s", server.listen_and_serve(&s, handler))
 }

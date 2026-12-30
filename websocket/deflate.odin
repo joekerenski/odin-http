@@ -203,6 +203,7 @@ deflate_message :: proc(d: ^Deflater, data: []byte, allocator := context.allocat
 		d.strm.avail_out = zlib.uInt(avail)
 		r := zlib.deflate(&d.strm, zlib.SYNC_FLUSH)
 		if r != zlib.OK && r != zlib.BUF_ERROR {
+			d.strm.next_in, d.strm.next_out = nil, nil
 			delete(out)
 			return nil, false
 		}
@@ -250,13 +251,17 @@ inflate_append :: proc(i: ^Inflater, data: []byte, out: ^[dynamic]byte, max: int
 		switch r {
 		case zlib.OK:
 		case zlib.STREAM_END:
-			// The peer ended the deflate stream (a final block); later data starts a new one.
-			zlib.inflateReset(&i.strm)
+			// The peer ended the deflate stream (a final block); with context takeover off the
+			// next message starts a new stream.
+			if i.reset { zlib.inflateReset(&i.strm) }
 			if i.strm.avail_in == 0 { return .Ok }
+			if !i.reset { return .Error }
 			continue
 		case zlib.BUF_ERROR:
-			// No progress possible: all input consumed.
-			return .Ok
+			// No progress is only fine once all input was consumed and there is output room.
+			if i.strm.avail_in == 0 && i.strm.avail_out != 0 { return .Ok }
+			if i.strm.avail_out == 0 { continue }
+			return .Error
 		case:
 			return .Error
 		}
@@ -269,6 +274,9 @@ inflate_append :: proc(i: ^Inflater, data: []byte, out: ^[dynamic]byte, max: int
 inflate_finish :: proc(i: ^Inflater, out: ^[dynamic]byte, max: int) -> Inflate_Result {
 	tail := [4]byte{0, 0, 0xFF, 0xFF}
 	res := inflate_append(i, tail[:], out, max)
+	// All four tail bytes must have been consumed: leftover input or a buffer error means the
+	// compressed message was truncated.
+	if res == .Ok && i.strm.avail_in != 0 { res = .Error }
 	if res == .Ok && i.reset { zlib.inflateReset(&i.strm) }
 	return res
 }

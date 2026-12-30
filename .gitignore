@@ -19,3 +19,6 @@ tests/autobahn/echo-server
 .hunt-bt.txt
 tests/autobahn/echo-client
 __pycache__/
+
+*.dSYM/
+*.bin
