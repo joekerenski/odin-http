@@ -22,6 +22,10 @@ ENGINE := http.TLS_Engine{
 	buffered       = engine_buffered,
 	error_string   = engine_error_string,
 	verify_error   = engine_verify_error,
+
+	server_context_ex = engine_server_context_ex,
+	client_context_ex = engine_client_context_ex,
+	alpn_protocol     = engine_alpn_protocol,
 }
 
 @(private, init)
@@ -44,6 +48,19 @@ engine_client_context :: proc(ca_file: string) -> (http.TLS_Context, string) {
 	ERR_clear_error()
 	ctx := client_ctx(ca_file)
 	if ctx == nil { return nil, error_string() }
+	return http.TLS_Context(ctx), ""
+}
+
+@(private="file")
+engine_server_context_ex :: proc(cfg: http.TLS_Server_Config) -> (http.TLS_Context, string) {
+	ctx, why := server_ctx_ex(cfg)
+	return http.TLS_Context(ctx), why
+}
+
+@(private="file")
+engine_client_context_ex :: proc(cfg: http.TLS_Client_Config) -> (http.TLS_Context, string) {
+	ctx, why := client_ctx_ex(cfg)
+	if ctx == nil { return nil, why }
 	return http.TLS_Context(ctx), ""
 }
 
@@ -178,4 +195,9 @@ engine_error_string :: proc() -> string {
 @(private="file")
 engine_verify_error :: proc(s: http.TLS_Session) -> string {
 	return verify_error(ssl_of(s))
+}
+
+@(private="file")
+engine_alpn_protocol :: proc(s: http.TLS_Session) -> string {
+	return alpn_selected(ssl_of(s))
 }

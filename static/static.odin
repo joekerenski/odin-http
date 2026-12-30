@@ -3,8 +3,8 @@ Static file serving for the HTTP server: a single file (`serve_file`) or a direc
 URL prefix (`serve_dir` / `dir_handler`).
 
 Files are streamed through the server's bounded file streaming primitive, with conditional requests
-(ETag / Last-Modified / 304), single byte ranges (206 / 416), and optional precompressed `.br` /
-`.gz` siblings negotiated with `Accept-Encoding`.
+(ETag / Last-Modified / 304 / 412 preconditions), single byte ranges (206 / 416), and optional
+precompressed `.br` / `.gz` siblings negotiated with `Accept-Encoding`.
 */
 package static
 
@@ -125,7 +125,9 @@ dir_handler_destroy :: proc(h: ^server.Handler) {
 Sends the content of the file at `path` as the response.
 
 The file is streamed in bounded chunks. Single byte ranges are supported (206/416), as are
-conditional GET/HEAD requests (ETag / Last-Modified -> 304). The content type is taken from `path`
+conditional requests: `If-Match` / `If-Unmodified-Since` (412) and `If-None-Match` /
+`If-Modified-Since` (304 for GET/HEAD), evaluated in RFC 9110 13.2.2 order. The content type is
+taken from `path`
 unless `content_type` is passed or a `Content-Type` header is already set on the response. On 404
 the derived Content-Type is removed.
 
@@ -278,12 +280,18 @@ file_job_on_stat :: proc(op: ^nbio.Operation, job: ^File_Job) {
 	}
 
 	req := server.response_request(res)
+	// nbio.stat only reports the file type and size (on Linux statx is requested with only the
+	// TYPE and SIZE masks, and the POSIX implementation only fills those two fields). We need
+	// mtime (with nanoseconds) for validators and inode so a same-size/same-mtime replacement
+	// cannot collide on the same ETag; fstat on the already-open descriptor is synchronous and
+	// cheap.
 	st: posix.stat_t
 	has_stat := posix.fstat(posix.FD(op.stat.handle), &st) == .OK
-	mtime_sec, mtime_nsec := i64(0), i64(0)
+	mtime_sec, mtime_nsec, inode := i64(0), i64(0), u64(0)
 	if has_stat {
 		mtime_sec  = i64(st.st_mtim.tv_sec)
 		mtime_nsec = i64(st.st_mtim.tv_nsec)
+		inode      = u64(st.st_ino)
 	}
 
 	etag: string
@@ -291,11 +299,28 @@ file_job_on_stat :: proc(op: ^nbio.Operation, job: ^File_Job) {
 		if existing, has := http.headers_get_lower(res.headers, "etag"); has {
 			etag = existing
 		} else {
-			etag = fmt.tprintf("\"%x-%x-%x%s\"", size, mtime_sec, mtime_nsec, encoding_suffix)
+			etag = fmt.tprintf("\"%x-%x-%x-%x%s\"", size, mtime_sec, mtime_nsec, inode, encoding_suffix)
 			http.headers_set_lower(&res.headers, "etag", etag)
 		}
 		if !http.headers_has_lower(res.headers, "last-modified") {
 			http.headers_set_lower(&res.headers, "last-modified", http.date_string(time.unix(mtime_sec, 0), context.temp_allocator))
+		}
+
+		// Preconditions in RFC 9110 13.2.2 order: If-Match, If-Unmodified-Since,
+		// If-None-Match, If-Modified-Since, then If-Range (with the Range below).
+		if_match, has_if_match := http.headers_get_lower(req.headers, "if-match")
+		if has_if_match {
+			// Strong comparison (RFC 9110 13.1.1): a weak tag never matches.
+			if !http.etag_matches(if_match, etag, weak = false) {
+				file_job_precondition_failed(res, op.stat.handle)
+				return
+			}
+		} else if ius, has_ius := http.headers_get_lower(req.headers, "if-unmodified-since"); has_ius {
+			// Ignored when If-Match is present (RFC 9110 13.1.4).
+			if ius_time, ok := http.date_parse(http.trim_ows(ius)); ok && mtime_sec > time.to_unix_seconds(ius_time) {
+				file_job_precondition_failed(res, op.stat.handle)
+				return
+			}
 		}
 
 		// Conditional GET/HEAD (RFC 9110 13.1.2, 13.1.3): If-None-Match takes precedence over
@@ -305,7 +330,7 @@ file_job_on_stat :: proc(op: ^nbio.Operation, job: ^File_Job) {
 			if inm, has_inm := http.headers_get_lower(req.headers, "if-none-match"); has_inm {
 				not_modified = http.etag_matches(inm, etag, weak = true)
 			} else if ims, has_ims := http.headers_get_lower(req.headers, "if-modified-since"); has_ims {
-				if ims_time, ok := http.date_parse(ims); ok && mtime_sec <= time.to_unix_seconds(ims_time) {
+				if ims_time, ok := http.date_parse(http.trim_ows(ims)); ok && mtime_sec <= time.to_unix_seconds(ims_time) {
 					not_modified = true
 				}
 			}
@@ -351,6 +376,14 @@ file_job_on_stat :: proc(op: ^nbio.Operation, job: ^File_Job) {
 	}
 
 	server.respond_file_handle(res, op.stat.handle, start, length)
+}
+
+@(private="file")
+file_job_precondition_failed :: proc(res: ^server.Response, handle: nbio.Handle) {
+	nbio.close(handle)
+	http.headers_delete(&res.headers, "content-type")
+	http.headers_delete(&res.headers, "accept-ranges")
+	server.respond_status(res, .Precondition_Failed)
 }
 
 /*

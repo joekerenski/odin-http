@@ -1,6 +1,7 @@
 package tests_server
 
 import "core:fmt"
+import "core:nbio"
 import "core:net"
 import "core:strings"
 import "core:sync"
@@ -29,27 +30,62 @@ stage1_client_async_dns_and_pool_keys_live :: proc(t: ^testing.T) {
 
 	port := ts.port
 
-	// A host name goes through the resolver pool; the blocking call waits for the callback.
-	res, err := client.get(fmt.tprintf("http://localhost:%i/", port))
-	testing.expectf(t, err == nil && res.status == .OK, "localhost: %v %v", err, res.status)
-	first := strings.clone(res.body, context.temp_allocator)
-	client.response_destroy(&res)
+	// Verify blocking client.get goes through the resolver pool cleanly.
+	blk_res, blk_err := client.get(fmt.tprintf("http://localhost:%i/", port))
+	testing.expectf(t, blk_err == nil && blk_res.status == .OK, "blocking localhost: %v %v", blk_err, blk_res.status)
+	client.response_destroy(&blk_res)
+
+	// Verify host-case normalization and plain-http ca_file pooling on an isolated thread-local
+	// event loop so parallel tests calling `client.close_idle_connections()` on the shared
+	// background loop cannot evict our pooled connection mid-assertion.
+	if err := nbio.acquire_thread_event_loop(); err != nil {
+		testing.expectf(t, false, "acquire loop: %v", err)
+		return
+	}
+	defer nbio.release_thread_event_loop()
+	defer client.close_idle_connections()
+
+	async_get :: proc(url: string, opts: client.Opts = client.Default_Opts) -> (string, client.Error) {
+		State :: struct {
+			done: bool,
+			body: string,
+			err:  client.Error,
+		}
+		st: State
+		r: client.Request
+		client.request_init(&r, .Get, context.temp_allocator)
+		defer client.request_destroy(&r)
+		err := client.request_async(&r, url, opts, &st, proc(res: client.Response, err: client.Error, ud: rawptr) {
+			s := (^State)(ud)
+			s.err = err
+			if err == nil {
+				s.body = strings.clone(res.body, context.temp_allocator)
+			}
+			r := res
+			client.response_destroy(&r)
+			s.done = true
+		})
+		if err != nil { return "", err }
+		for !st.done {
+			if terr := nbio.tick(); terr != nil { return "", .Network_Error }
+		}
+		return st.body, st.err
+	}
+
+	first, err := async_get(fmt.tprintf("http://localhost:%i/", port))
+	testing.expectf(t, err == nil, "localhost: %v", err)
 
 	// Host case is normalized in the pool key: the same connection is reused.
-	res2, err2 := client.get(fmt.tprintf("http://LOCALHOST:%i/", port))
-	testing.expectf(t, err2 == nil && res2.status == .OK, "LOCALHOST: %v %v", err2, res2.status)
-	testing.expectf(t, res2.body == first, "host case did not share the pooled connection: %q vs %q", res2.body, first)
-	client.response_destroy(&res2)
+	second, err2 := async_get(fmt.tprintf("http://LOCALHOST:%i/", port))
+	testing.expectf(t, err2 == nil, "LOCALHOST: %v", err2)
+	testing.expectf(t, second == first, "host case did not share the pooled connection: %q vs %q", second, first)
 
 	// For plain http:// the CA file isn't part of the origin key.
-	res3, err3 := client.get(fmt.tprintf("http://127.0.0.1:%i/", port), {tls_ca_file = "/one.pem"})
-	testing.expectf(t, err3 == nil && res3.status == .OK, "http ca one: %v %v", err3, res3.status)
-	ca_port := strings.clone(res3.body, context.temp_allocator)
-	client.response_destroy(&res3)
-	res4, err4 := client.get(fmt.tprintf("http://127.0.0.1:%i/", port), {tls_ca_file = "/two.pem"})
-	testing.expectf(t, err4 == nil && res4.status == .OK, "http ca two: %v %v", err4, res4.status)
-	testing.expectf(t, res4.body == ca_port, "http ca_file split the pool key: %q vs %q", res4.body, ca_port)
-	client.response_destroy(&res4)
+	ca_port, err3 := async_get(fmt.tprintf("http://127.0.0.1:%i/", port), {tls_ca_file = "/one.pem"})
+	testing.expectf(t, err3 == nil, "http ca one: %v", err3)
+	ca_port2, err4 := async_get(fmt.tprintf("http://127.0.0.1:%i/", port), {tls_ca_file = "/two.pem"})
+	testing.expectf(t, err4 == nil, "http ca two: %v", err4)
+	testing.expectf(t, ca_port2 == ca_port, "http ca_file split the pool key: %q vs %q", ca_port2, ca_port)
 }
 
 @(private="file")

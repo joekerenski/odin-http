@@ -121,6 +121,9 @@ Open from the thread's start until its connections are drained at shutdown.
 */
 @(private="package")
 Mailbox :: struct {
+	// Guards `mail`, `bytes`, `waking` and `closed`. Taken after `response_mailboxes_mu` (never
+	// the other way around); `response_mailbox_close` waits for it before releasing the loop.
+	mu:     sync.Mutex,
 	loop:   ^nbio.Event_Loop,
 	mail:   [dynamic]Mail,
 	bytes:  int,
@@ -128,7 +131,7 @@ Mailbox :: struct {
 	closed: bool, // Out of the map, the queued drain drops the mail and frees it.
 }
 
-// Guards `response_mailboxes` and every mailbox's fields.
+// Guards the map (and the `closed` flag while it is being set); per-mailbox data uses `mb.mu`.
 @(private="package")
 response_mailboxes_mu: sync.Mutex
 @(private="package")
@@ -160,19 +163,32 @@ response_mailbox_open :: proc(loop: ^nbio.Event_Loop) {
 // and is released.
 @(private="package")
 response_mailbox_close :: proc(loop: ^nbio.Event_Loop) {
-	sync.guard(&response_mailboxes_mu)
-	mb := response_mailboxes[loop] or_else nil
-	if mb == nil { return }
+	mb: ^Mailbox
+	free_now := false
+
+	sync.mutex_lock(&response_mailboxes_mu)
+	mb = response_mailboxes[loop] if response_mailboxes != nil else nil
+	if mb == nil {
+		sync.mutex_unlock(&response_mailboxes_mu)
+		return
+	}
 	delete_key(&response_mailboxes, loop)
 	if len(response_mailboxes) == 0 {
 		delete(response_mailboxes)
 		response_mailboxes = nil
 	}
+	// Waiting for the mailbox lock also waits for any enqueue that found `mb` before removal
+	// (and may be scheduling a drain on its loop) to finish.
+	sync.mutex_lock(&mb.mu)
+	sync.mutex_unlock(&response_mailboxes_mu)
 	if mb.waking {
 		mb.closed = true // The queued drain drops what's left and frees it.
 	} else {
-		response_mailbox_free(mb)
+		free_now = true
 	}
+	sync.mutex_unlock(&mb.mu)
+
+	if free_now { response_mailbox_free(mb) }
 }
 
 @(private="file")
@@ -191,19 +207,26 @@ mailbox_enqueue :: proc(m: Mail) -> bool {
 	cost := size_of(Mail) + len(m.data)
 	keep := false
 	if cost <= RESPONSE_MAILBOX_LIMIT {
-		sync.guard(&response_mailboxes_mu)
+		sync.mutex_lock(&response_mailboxes_mu)
 		mb := response_mailboxes[m.loop] if m.loop != nil && response_mailboxes != nil else nil
-		if mb != nil && !mb.closed && cost <= RESPONSE_MAILBOX_LIMIT - mb.bytes {
-			if mb.mail.allocator.procedure == nil { mb.mail.allocator = allocator }
-			append(&mb.mail, m)
-			mb.bytes += cost
-			if !mb.waking {
-				mb.waking = true
-				// While the mailbox is in the map its loop is alive (it's closed before the loop is
-				// released, under this lock), and the drain runs before the release (`nbio.run`).
-				nbio.timeout_poly(0, mb, response_mailbox_drain, l = mb.loop)
+		if mb != nil && !mb.closed {
+			sync.mutex_lock(&mb.mu)
+			sync.mutex_unlock(&response_mailboxes_mu)
+			if cost <= RESPONSE_MAILBOX_LIMIT - mb.bytes {
+				if mb.mail.allocator.procedure == nil { mb.mail.allocator = allocator }
+				append(&mb.mail, m)
+				mb.bytes += cost
+				if !mb.waking {
+					mb.waking = true
+					// Holding `mb.mu` keeps `response_mailbox_close` from releasing the loop until
+					// the drain is scheduled; the drain itself runs before the release (`nbio.run`).
+					nbio.timeout_poly(0, mb, response_mailbox_drain, l = mb.loop)
+				}
+				keep = true
 			}
-			keep = true
+			sync.mutex_unlock(&mb.mu)
+		} else {
+			sync.mutex_unlock(&response_mailboxes_mu)
 		}
 	}
 	if !keep {
@@ -220,7 +243,7 @@ response_mailbox_drain :: proc(_: ^nbio.Operation, mb: ^Mailbox) {
 	mail: [dynamic]Mail
 	closed: bool
 	{
-		sync.guard(&response_mailboxes_mu)
+		sync.guard(&mb.mu)
 		mail = mb.mail
 		mb.mail = {}
 		mb.bytes = 0

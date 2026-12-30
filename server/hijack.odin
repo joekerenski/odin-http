@@ -55,6 +55,7 @@ response_hijack :: proc(r: ^Response, user_data: rawptr, cb: Hijack_Callback, on
 
 	conn := r._conn
 	req  := &conn.loop.req
+	conn.handler_deadline = {}
 
 	if conn.state >= .Will_Close {
 		log.info("refusing to hijack a connection that is closing")

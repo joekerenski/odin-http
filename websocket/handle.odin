@@ -73,6 +73,9 @@ loop's operation queue can't fill up however fast other threads send.
 */
 @(private)
 Mailbox :: struct {
+	// Guards this mailbox's fields (mail, bytes, open, waking). Only held briefly, never while
+	// touching `mailboxes` (which uses `mailboxes_mu` for map lookups/creation/removal).
+	mu:     sync.Mutex,
 	loop:   ^nbio.Event_Loop,
 	mail:   [dynamic]Mail,
 	bytes:  int,
@@ -92,7 +95,7 @@ Mail :: struct {
 	on_result: proc(h: Handle, res: Send_Result),
 }
 
-// Guards `mailboxes` and every mailbox's fields.
+// Guards the `mailboxes` map itself (lookups, insertions, removals).
 @(private)
 mailboxes_mu: sync.Mutex
 @(private)
@@ -118,22 +121,31 @@ post :: proc(h: Handle, m: Mail) {
 	}
 	cost := mail_bytes(m)
 
-	keep := false
+	// Look up the mailbox under the map lock and take the mailbox lock while still holding it:
+	// otherwise a concurrent unregister could remove and free the mailbox before it is locked.
+	mb: ^Mailbox
 	{
-		if sync.guard(&mailboxes_mu) {
-			mb := mailboxes[h.loop]
-			if mb != nil && mb.open && cost <= MAILBOX_LIMIT - mb.bytes {
-				if mb.mail.allocator.procedure == nil { mb.mail.allocator = allocator }
-				append(&mb.mail, m)
-				mb.bytes += cost
-				if !mb.waking {
-					mb.waking = true
-					// While the mailbox is open its loop is alive (its connections are on it), and
-					// holding the lock keeps it open until this is queued.
-					nbio.timeout_poly(0, mb, drain, l = mb.loop)
-				}
-				keep = true
+		sync.guard(&mailboxes_mu)
+		if found := mailboxes[h.loop]; found != nil {
+			sync.mutex_lock(&found.mu)
+			mb = found
+		}
+	}
+
+	keep := false
+	if mb != nil {
+		defer sync.mutex_unlock(&mb.mu)
+		if mb.open && cost <= MAILBOX_LIMIT - mb.bytes {
+			if mb.mail.allocator.procedure == nil { mb.mail.allocator = allocator }
+			append(&mb.mail, m)
+			mb.bytes += cost
+			if !mb.waking {
+				mb.waking = true
+				// While the mailbox is open its loop is alive (its connections are on it), and
+				// holding its lock keeps it open until this is queued.
+				nbio.timeout_poly(0, mb, drain, l = mb.loop)
 			}
+			keep = true
 		}
 	}
 	if !keep {
@@ -150,7 +162,7 @@ drain :: proc(_: ^nbio.Operation, mb: ^Mailbox) {
 	mail: [dynamic]Mail
 	closed: bool
 	{
-		sync.guard(&mailboxes_mu)
+		sync.guard(&mb.mu)
 		mail = mb.mail
 		mb.mail = {}
 		mb.bytes = 0
@@ -232,19 +244,27 @@ unregister :: proc(c: ^Conn) {
 
 		// The loop's last connection: close its mailbox, pending mail is for closed connections.
 		allocator := runtime.heap_allocator()
-		sync.guard(&mailboxes_mu)
-		mb := mailboxes[c._loop]
-		delete_key(&mailboxes, c._loop)
-		if mb == nil { return }
-		mb.open = false
-		if !mb.waking {
-			for m in mb.mail {
-				delete(m.data, allocator)
-				delete(m.ids, allocator)
-			}
-			delete(mb.mail)
-			free(mb, allocator)
+		mb: ^Mailbox
+		{
+			sync.guard(&mailboxes_mu)
+			mb = mailboxes[c._loop]
+			delete_key(&mailboxes, c._loop)
 		}
+		if mb == nil { return }
+		free_mb := false
+		{
+			sync.guard(&mb.mu)
+			mb.open = false
+			if !mb.waking {
+				for m in mb.mail {
+					delete(m.data, allocator)
+					delete(m.ids, allocator)
+				}
+				delete(mb.mail)
+				free_mb = true
+			}
+		}
+		if free_mb { free(mb, allocator) }
 		// Otherwise the queued drain frees it.
 	}
 }

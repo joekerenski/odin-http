@@ -147,8 +147,11 @@ Conn :: struct {
 	_ping_sent:      time.Time,
 	_awaiting_pong:  bool,
 
-	// Write side.
-	_queue:            [dynamic]Out_Frame,
+	// Write side. Frames wait in a circular buffer (ring) so popping sent frames is O(1):
+	// valid entries are `_queue_buf[(_queue_head + i) % len(_queue_buf)]` for i in 0 ..< _queue_len.
+	_queue_buf:        []Out_Frame,
+	_queue_head:       int,
+	_queue_len:        int,
 	_queued_bytes:     int,
 	_queued_controls:  int,
 	_send_pending:     bool,
@@ -233,6 +236,76 @@ queued_frame_bytes :: proc(buf_len: int) -> int {
 	return size_of(Out_Frame) + buf_len
 }
 
+// --- Send queue (ring buffer) ---
+
+@(private)
+QUEUE_INITIAL_CAP :: 8
+@(private)
+QUEUE_SHRINK_THRESHOLD :: 64
+
+@(private)
+queue_at :: #force_inline proc(c: ^Conn, i: int) -> ^Out_Frame {
+	return &c._queue_buf[(c._queue_head + i) % len(c._queue_buf)]
+}
+
+@(private)
+queue_grow :: proc(c: ^Conn, min_cap: int) {
+	old := c._queue_buf
+	new_cap := max(QUEUE_INITIAL_CAP, len(old) * 2)
+	if new_cap < min_cap { new_cap = min_cap }
+	next := make([]Out_Frame, new_cap, c._allocator)
+	for i in 0 ..< c._queue_len { next[i] = queue_at(c, i)^ }
+	if old != nil { delete(old, c._allocator) }
+	c._queue_buf = next
+	c._queue_head = 0
+}
+
+@(private)
+queue_push :: proc(c: ^Conn, f: Out_Frame) {
+	if c._queue_len == len(c._queue_buf) {
+		queue_grow(c, c._queue_len + 1)
+	}
+	c._queue_buf[(c._queue_head + c._queue_len) % len(c._queue_buf)] = f
+	c._queue_len += 1
+}
+
+@(private)
+queue_insert :: proc(c: ^Conn, at: int, f: Out_Frame) {
+	idx := clamp(at, 0, c._queue_len)
+	if c._queue_len == len(c._queue_buf) {
+		queue_grow(c, c._queue_len + 1)
+	}
+	for i := c._queue_len; i > idx; i -= 1 {
+		queue_at(c, i)^ = queue_at(c, i - 1)^
+	}
+	queue_at(c, idx)^ = f
+	c._queue_len += 1
+}
+
+@(private)
+queue_pop_front :: proc(c: ^Conn) -> Out_Frame {
+	f := c._queue_buf[c._queue_head]
+	c._queue_buf[c._queue_head] = {}
+	c._queue_len -= 1
+	if c._queue_len == 0 {
+		c._queue_head = 0
+		if len(c._queue_buf) > QUEUE_SHRINK_THRESHOLD {
+			delete(c._queue_buf, c._allocator)
+			c._queue_buf = nil
+		}
+	} else {
+		c._queue_head = (c._queue_head + 1) % len(c._queue_buf)
+	}
+	return f
+}
+
+@(private)
+queue_free_all :: proc(c: ^Conn) {
+	for i in 0 ..< c._queue_len { frame_free(c, queue_at(c, i)^) }
+	if c._queue_buf != nil { delete(c._queue_buf, c._allocator) }
+	c._queue_buf, c._queue_head, c._queue_len = nil, 0, 0
+}
+
 // Initial encoded frame size (header + payload) for a data frame before compression.
 @(private)
 frame_cost_for_payload :: proc(c: ^Conn, payload_len: int) -> int {
@@ -272,7 +345,7 @@ queue_shared_frame :: proc(c: ^Conn, sf: ^Shared_Frame, payload_len: int) -> Sen
 	cost := queued_frame_bytes(len(sf.buf))
 	if cost > c._opts.send_queue_limit - c._queued_bytes { return .Queue_Full }
 	sf.refs += 1
-	append(&c._queue, Out_Frame{buf = sf.buf, shared = sf, payload_len = payload_len, data = true})
+	queue_push(c, Out_Frame{buf = sf.buf, shared = sf, payload_len = payload_len, data = true})
 	c._queued_bytes += cost
 	send_next(c)
 	return .Ok
@@ -339,9 +412,8 @@ conn_init :: proc(c: ^Conn, role: Role, opts: Opts, callbacks: Callbacks, alloca
 	if c._opts.pong_timeout     <= 0 { c._opts.pong_timeout     = 30 * time.Second }
 	if c._opts.close_timeout    <= 0 { c._opts.close_timeout    = 5 * time.Second }
 	c._write_timeout = c._opts.write_timeout
-	c._rbuf.allocator  = allocator
-	c._msg.allocator   = allocator
-	c._queue.allocator = allocator
+	c._rbuf.allocator = allocator
+	c._msg.allocator  = allocator
 }
 
 // Sets up compression with the negotiated parameters, false when zlib failed.
@@ -657,18 +729,19 @@ handle_frame :: proc(c: ^Conn, h: Frame_Header, payload: []byte) {
 @(private)
 drop_queued_non_close :: proc(c: ^Conn) {
 	start := c._inflight if c._send_pending else 0
-	if start > len(c._queue) { start = len(c._queue) }
-	i := start
-	for i < len(c._queue) {
-		f := c._queue[i]
+	if start > c._queue_len { start = c._queue_len }
+	keep := start
+	for i := start; i < c._queue_len; i += 1 {
+		f := queue_at(c, i)^
 		if f.close {
-			i += 1
+			if keep != i { queue_at(c, keep)^ = f }
+			keep += 1
 			continue
 		}
 		account_frame_removed(c, f)
 		frame_free(c, f)
-		ordered_remove(&c._queue, i)
 	}
+	c._queue_len = keep
 }
 
 // Appends an uncompressed fragment, false if the connection was failed.
@@ -810,7 +883,7 @@ finish_close :: proc(c: ^Conn) {
 
 @(private)
 has_queued_close :: proc(c: ^Conn) -> bool {
-	for f in c._queue { if f.close { return true } }
+	for i in 0 ..< c._queue_len { if queue_at(c, i).close { return true } }
 	return false
 }
 
@@ -861,8 +934,11 @@ push_frame :: proc(c: ^Conn, opcode: Opcode, payload: []byte, is_close := false,
 	h := write_header(hdr[:], true, opcode, len(payload), mask, rsv)
 	buf := make([]byte, len(h) + len(payload), c._allocator)
 	copy(buf, h)
-	copy(buf[len(h):], payload)
-	if m, ok := mask.?; ok { apply_mask(buf[len(h):], m) }
+	if m, ok := mask.?; ok {
+		copy_and_mask(buf[len(h):], payload, m)
+	} else {
+		copy(buf[len(h):], payload)
+	}
 
 	f := Out_Frame{buf = buf, payload_len = len(payload), close = is_close, data = !is_control(opcode)}
 	if f.data {
@@ -876,13 +952,13 @@ push_frame :: proc(c: ^Conn, opcode: Opcode, payload: []byte, is_close := false,
 	// everything else, including close, keeps its order.
 	if opcode == .Ping || opcode == .Pong {
 		at := c._inflight if c._send_pending else 0
-		at = min(at, len(c._queue))
-		for at < len(c._queue) && !c._queue[at].data && !c._queue[at].close {
+		at = min(at, c._queue_len)
+		for at < c._queue_len && !queue_at(c, at).data && !queue_at(c, at).close {
 			at += 1
 		}
-		inject_at(&c._queue, at, f)
+		queue_insert(c, at, f)
 	} else {
-		append(&c._queue, f)
+		queue_push(c, f)
 	}
 	send_next(c)
 }
@@ -902,12 +978,12 @@ MAX_SEND_BATCH :: 64
 
 @(private)
 send_next :: proc(c: ^Conn) {
-	if c._send_pending || c._aborting || len(c._queue) == 0 { return }
+	if c._send_pending || c._aborting || c._queue_len == 0 { return }
 	// Everything queued (up to a limit) in one go: one operation for many small messages.
-	n := min(len(c._queue), MAX_SEND_BATCH)
+	n := min(c._queue_len, MAX_SEND_BATCH)
 	bufs: [MAX_SEND_BATCH][]byte
 	for i in 0 ..< n {
-		f := &c._queue[i]
+		f := queue_at(c, i)
 		bufs[i] = f.buf[f.sent:]
 	}
 	c._inflight = n
@@ -932,7 +1008,7 @@ on_sent :: proc(c: ^Conn, sent: int, err: IO_Error) {
 	sent := sent
 	done := 0
 	for i in 0 ..< c._inflight {
-		f := &c._queue[i]
+		f := queue_at(c, i)
 		left := len(f.buf) - f.sent
 		if sent < left {
 			f.sent += sent
@@ -945,19 +1021,19 @@ on_sent :: proc(c: ^Conn, sent: int, err: IO_Error) {
 	c._inflight = 0
 
 	close_sent := false
-	for f in c._queue[:done] {
+	for _ in 0 ..< done {
+		f := queue_pop_front(c)
 		account_frame_removed(c, f)
 		if f.close { close_sent = true }
 		frame_free(c, f)
 	}
-	remove_range(&c._queue, 0, done)
 
 	if close_sent && (c._close_after_send || c._close_received) {
 		finish_close(c)
 		return
 	}
 
-	if len(c._queue) == 0 {
+	if c._queue_len == 0 {
 		if c._cb.on_drain != nil && c.state == .Open {
 			context.temp_allocator = c._temp
 			c._cb.on_drain(c)
@@ -1028,8 +1104,7 @@ maybe_finalize :: proc(c: ^Conn) {
 		c._cb.on_close(c, code, reason)
 	}
 
-	for f in c._queue { frame_free(c, f) }
-	delete(c._queue)
+	queue_free_all(c)
 	delete(c._rbuf)
 	delete(c._msg)
 	delete(c._peer_reason, c._allocator)

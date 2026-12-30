@@ -63,7 +63,7 @@ Scanner :: struct {
 	timed_out:                    bool,
 }
 
-INIT_BUF_SIZE :: 1024
+INIT_BUF_SIZE :: 4096
 DEFAULT_MAX_CONSECUTIVE_EMPTY_READS :: 128
 
 scanner_init :: proc(s: ^Scanner, c: ^Connection, buf_allocator := context.allocator) {
@@ -116,6 +116,22 @@ scanner_reset :: proc(s: ^Scanner) {
 	s.min_rate                     = 0
 	s.rate_deadline                = {}
 	s.timed_out                    = false
+}
+
+// Resets a scanner for a pooled connection: drops any buffered bytes and keeps a small ready
+// buffer (4-8 KiB) so the next connection's first read doesn't allocate, shrinking anything bigger.
+scanner_reset_for_pool :: proc(s: ^Scanner) {
+	scanner_reset(s)
+	target := INIT_BUF_SIZE
+	if cap(s.buf) > 2 * target {
+		new_buf := make([dynamic]byte, target, target, s.buf.allocator)
+		delete(s.buf)
+		s.buf = new_buf
+	} else {
+		resize(&s.buf, target)
+	}
+	s.start = 0
+	s.end   = 0
 }
 
 // Starts enforcing `min_rate` from now on, with a grace of `read_timeout`.

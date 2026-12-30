@@ -1,5 +1,34 @@
 package http
 
+// A certificate selected by SNI (server name from the ClientHello), from its PEM files.
+TLS_SNI_Cert :: struct {
+	host:      string,
+	cert_file: string,
+	key_file:  string,
+}
+
+// Extended server context configuration: the primary certificate, optional SNI certificates,
+// optional client certificate verification (mTLS), and the ALPN protocols to accept (in server
+// preference order; empty defaults to {"http/1.1"}).
+TLS_Server_Config :: struct {
+	cert_file:           string,
+	key_file:            string,
+	sni_certs:           []TLS_SNI_Cert,
+	client_ca_file:      string,
+	require_client_cert: bool,
+	alpn:                []string,
+}
+
+// Extended client context configuration: the CA bundle (system trust store when empty), an
+// optional client certificate and key (mTLS), and the ALPN protocols to offer (client preference
+// order; empty offers none).
+TLS_Client_Config :: struct {
+	ca_file:           string,
+	client_cert_file:  string,
+	client_key_file:   string,
+	alpn:              []string,
+}
+
 /*
 The TLS implementation behind HTTPS (`Server_Opts.tls`), the client's https:// and the WebSocket
 client's wss://. This package doesn't link one: plain HTTP needs no TLS library. Importing one installs
@@ -56,6 +85,14 @@ TLS_Engine :: struct {
 	error_string:   proc() -> string,
 	// Why the peer's certificate was rejected, "" when it wasn't.
 	verify_error:   proc(s: TLS_Session) -> string,
+
+	// Optional: engines that don't implement these leave them nil. See `TLS_Server_Config` and
+	// `TLS_Client_Config`. The contexts are released with `context_free` as usual.
+	server_context_ex: proc(cfg: TLS_Server_Config) -> (ctx: TLS_Context, why: string),
+	client_context_ex: proc(cfg: TLS_Client_Config) -> (ctx: TLS_Context, why: string),
+	// The ALPN protocol negotiated on `s`, "" when none was. The string is owned by the session and
+	// stays valid until it is freed.
+	alpn_protocol:     proc(s: TLS_Session) -> string,
 }
 
 TLS_Context :: distinct rawptr

@@ -2,8 +2,8 @@ package client
 
 import "base:runtime"
 
-import "core:fmt"
 import "core:net"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -78,14 +78,57 @@ pool_close_all :: proc() {
 	pool = {}
 }
 
+@(private="file")
+key_put :: proc(buf: []byte, pos: ^int, s: string) -> bool {
+	if pos^ + len(s) > len(buf) { return false }
+	copy(buf[pos^:], s)
+	pos^ += len(s)
+	return true
+}
+
+// Formats the pool key (scheme, lower-case host, port, CA file for https, and the proxy origin
+// when proxied) into `buf` without allocating. Only a brand-new pool bucket clones the key.
 @(private)
-origin_key :: proc(t: Target, ca_file: string, allocator := context.temp_allocator) -> string {
-	host := strings.to_lower(t.host, context.temp_allocator)
-	defer delete(host, context.temp_allocator)
-	if t.tls {
-		return fmt.aprintf("https|%s|%i|%s", host, t.port, ca_file, allocator = allocator)
+origin_key_into :: proc(buf: []byte, t: Target, ca_file, proxy_key: string) -> (key: string, ok: bool) {
+	pos := 0
+	if !key_put(buf, &pos, "https|" if t.tls else "http|") { return "", false }
+	if pos + len(t.host) > len(buf) { return "", false }
+	for i in 0 ..< len(t.host) {
+		ch := t.host[i]
+		if ch >= 'A' && ch <= 'Z' { ch += 32 }
+		buf[pos] = ch
+		pos += 1
 	}
-	return fmt.aprintf("http|%s|%i", host, t.port, allocator = allocator)
+	if !key_put(buf, &pos, "|") { return "", false }
+	tmp: [24]byte
+	ps, _ := strconv.write_int(tmp[:], i64(t.port), 10)
+	if !key_put(buf, &pos, ps) { return "", false }
+	if t.tls {
+		if !key_put(buf, &pos, "|") || !key_put(buf, &pos, ca_file) { return "", false }
+	}
+	if proxy_key != "" {
+		if !key_put(buf, &pos, "|proxy|") || !key_put(buf, &pos, proxy_key) { return "", false }
+	}
+	return string(buf[:pos]), true
+}
+
+// Fallback when the stack buffer is too small (e.g. a very long CA file path).
+@(private)
+origin_key_alloc :: proc(t: Target, ca_file, proxy_key: string, allocator := context.temp_allocator) -> string {
+	sb := strings.builder_make(0, 64, allocator)
+	strings.write_string(&sb, "https|" if t.tls else "http|")
+	strings.write_string(&sb, strings.to_lower(t.host, context.temp_allocator))
+	strings.write_byte(&sb, '|')
+	strings.write_int(&sb, t.port)
+	if t.tls {
+		strings.write_byte(&sb, '|')
+		strings.write_string(&sb, ca_file)
+	}
+	if proxy_key != "" {
+		strings.write_string(&sb, "|proxy|")
+		strings.write_string(&sb, proxy_key)
+	}
+	return strings.to_string(sb)
 }
 
 // An idle connection to the origin that still looks usable, the most recently used first.
@@ -120,8 +163,9 @@ pool_put :: proc(key: string, ic: Idle_Conn, max_per_origin: int) {
 	if pool.conns == nil { pool.conns = make(map[string][dynamic]Idle_Conn, 8, runtime.heap_allocator()) }
 	list, has := &pool.conns[key]
 	if !has {
-		pool.conns[cloned_key(key)] = make([dynamic]Idle_Conn, 0, 4, runtime.heap_allocator())
-		list = &pool.conns[key]
+		ck := cloned_key(key)
+		pool.conns[ck] = make([dynamic]Idle_Conn, 0, 4, runtime.heap_allocator())
+		list = &pool.conns[ck]
 	}
 	if len(list) >= max_per_origin {
 		// Drop the oldest.

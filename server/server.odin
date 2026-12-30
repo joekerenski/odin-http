@@ -90,6 +90,15 @@ Server_Opts :: struct {
 	// How long a graceful shutdown waits for active requests before forcefully closing their
 	// connections. Defaults to 30 seconds.
 	shutdown_timeout:        time.Duration,
+	// How long a handler may take to send a response (or start streaming/hijacking), measured from
+	// when the handler is entered. When it expires the connection is closed and reclaimed.
+	// 0 (default) disables the timeout, so long-lived streams are unaffected unless configured.
+	handler_timeout:         time.Duration,
+
+	// Number of reverse proxies in front of the server trusted to set `X-Forwarded-For`,
+	// `X-Forwarded-Proto` and `X-Forwarded-Host` (see `request_client_ip`, `request_scheme`,
+	// `request_host`). 0 (default) ignores those headers and uses the direct connection.
+	trusted_proxies:         int,
 
 	// Serve HTTPS: the certificate and key files, see `TLS_Opts`. Plain HTTP when nil.
 	tls:                     Maybe(TLS_Opts),
@@ -143,11 +152,17 @@ Server :: struct {
 	tls:            Server_TLS,
 }
 
+// Most closed connections kept per thread for reuse by new connections.
+@(private)
+MAX_POOLED_CONNS :: 128
+
 Server_Thread :: struct {
 	server:       ^Server,
 	thread:       ^thread.Thread,
 	event_loop:   ^nbio.Event_Loop,
 	conns:        map[net.TCP_Socket]^Connection,
+	// Closed connections kept for reuse (arena + scanner buffer already set up).
+	conn_pool:    [dynamic]^Connection,
 	state:        Server_State,
 	accept:       ^nbio.Operation,
 	// A pending timer that re-arms accepting (back-off after errors, or waiting for room under
@@ -296,6 +311,7 @@ _server_thread_init :: proc(s: ^Server, ttd: ^Server_Thread) {
 	td.server = s
 
 	td.conns = make(map[net.TCP_Socket]^Connection)
+	td.conn_pool.allocator = s.conn_allocator
 
 	if td != &s.threads[0] {
 		if err := nbio.acquire_thread_event_loop(); err != nil {
@@ -490,6 +506,13 @@ _server_thread_shutdown :: proc(s: ^Server, loc := #caller_location) {
 
 	td.state = .Cleaning
 
+	// Free connections kept in the pool: they no longer count as open.
+	for c in td.conn_pool {
+		connection_destroy(c)
+	}
+	delete(td.conn_pool)
+	td.conn_pool = nil
+
 	// Before `nbio.run`: a drain queued until now runs in it, nothing is queued after.
 	response_mailbox_close(td.event_loop)
 	nbio.run()
@@ -580,7 +603,6 @@ connection_set_state :: proc(c: ^Connection, s: Connection_State) -> bool {
 	return true
 }
 
-// TODO/PERF: pool the connections, saves having to allocate scanner buf and temp_allocator every time.
 Connection :: struct {
 	server:         ^Server,
 	socket:         net.TCP_Socket,
@@ -599,10 +621,11 @@ Connection :: struct {
 	// Deadlines of the pending read / write, zero for none. The thread's sweeper (`server_sweep`)
 	// shuts the socket down once one passes, which fails the pending operation, and sets the
 	// matching `_expired` flag so the failure is reported as a timeout.
-	read_deadline:  time.Time,
-	write_deadline: time.Time,
-	read_expired:   bool,
-	write_expired:  bool,
+	read_deadline:    time.Time,
+	write_deadline:   time.Time,
+	handler_deadline: time.Time,
+	read_expired:     bool,
+	write_expired:    bool,
 
 	// TLS state, nil for plain HTTP (and once hijacked: the new owner has it).
 	tls:            ^TLS_Conn,
@@ -840,18 +863,19 @@ connection_has_pending_io :: proc(c: ^Connection) -> bool {
 	return false
 }
 
-// Frees a connection abandoned during shutdown; only called when no I/O is pending.
+// Completely frees a connection and its resources (does not touch `server.conn_count`).
 @(private)
-connection_destroy_abandoned :: proc(c: ^Connection) {
-	c.state = .Closed
+connection_destroy :: proc(c: ^Connection) {
+	server := c.server
 	if c.hijack != nil {
-		free(c.hijack, c.server.conn_allocator)
+		free(c.hijack, server.conn_allocator)
 		c.hijack = nil
 	}
 	if s := c.response_stream; s != nil {
 		delete(s._out)
 		delete(s._inflight)
 		delete(s._scratch)
+		delete(s._trailers)
 		c.response_stream = nil
 	}
 	if file, has_file := c.loop.res._file.?; has_file {
@@ -861,8 +885,81 @@ connection_destroy_abandoned :: proc(c: ^Connection) {
 	tls_conn_destroy(c)
 	virtual.arena_destroy(&c.temp_allocator)
 	scanner_destroy(&c.scanner)
-	server := c.server
 	free(c, server.conn_allocator)
+}
+
+// Puts a closed connection back in the thread's pool, or frees it when the pool is full.
+// The caller already removed it from `td.conns` and decremented `conn_count`.
+@(private)
+connection_recycle :: proc(c: ^Connection) {
+	assert_has_td()
+	server := c.server
+	if len(td.conn_pool) >= MAX_POOLED_CONNS {
+		connection_destroy(c)
+		return
+	}
+
+	if c.hijack != nil {
+		free(c.hijack, server.conn_allocator)
+		c.hijack = nil
+	}
+	if s := c.response_stream; s != nil {
+		delete(s._out)
+		delete(s._inflight)
+		delete(s._scratch)
+		delete(s._trailers)
+		c.response_stream = nil
+	}
+	if file, has_file := c.loop.res._file.?; has_file {
+		nbio.close(file.handle)
+		c.loop.res._file = nil
+	}
+	tls_conn_destroy(c)
+
+	// Reset the per-request arena in place, keeping its chunk allocated.
+	free_all(virtual.arena_allocator(&c.temp_allocator))
+
+	if c.scanner.buf.allocator.procedure == nil {
+		c.scanner.buf.allocator = server.conn_allocator
+	}
+	scanner_reset_for_pool(&c.scanner)
+
+	arena := c.temp_allocator
+	buf := c.scanner.buf
+	c^ = {}
+	c.server = server
+	c.temp_allocator = arena
+	scanner_init(&c.scanner, c, server.conn_allocator)
+	c.scanner.buf = buf
+	append(&td.conn_pool, c)
+}
+
+// Takes a connection from the pool or allocates and initializes a fresh one.
+@(private)
+connection_acquire :: proc(td: ^Server_Thread, server: ^Server) -> ^Connection {
+	if len(td.conn_pool) > 0 {
+		c := pop(&td.conn_pool)
+		c.server = server
+		c.scanner.connection = c
+		return c
+	}
+	c := new(Connection, server.conn_allocator)
+	if err := virtual.arena_init_growing(&c.temp_allocator); err != nil {
+		log.errorf("could not allocate connection arena: %v", err)
+		free(c, server.conn_allocator)
+		return nil
+	}
+	c.server = server
+	scanner_init(&c.scanner, c, server.conn_allocator)
+	return c
+}
+
+// Frees a connection abandoned during shutdown; only called when no I/O is pending.
+@(private)
+connection_destroy_abandoned :: proc(c: ^Connection) {
+	c.state = .Closed
+	server := c.server
+	connection_destroy(c)
 	sync.atomic_sub(&server.conn_count.raw, 1)
 }
 
@@ -882,13 +979,9 @@ connection_finish_close :: proc(_: ^nbio.Operation, c: ^Connection) {
 			log.debugf("closed connection: %i", c.socket)
 
 			c.state = .Closed
-
-			virtual.arena_destroy(&c.temp_allocator)
-
-			scanner_destroy(&c.scanner)
 			delete_key(&td.conns, c.socket)
 			server := c.server
-			free(c, server.conn_allocator)
+			connection_recycle(c)
 
 			sync.atomic_sub(&server.conn_count.raw, 1)
 			if td.accept == nil && td.accept_retry == nil && td.state == .Serving {
@@ -963,9 +1056,13 @@ on_accept :: proc(op: ^nbio.Operation, server: ^Server) {
 	// sent separately (files, 100-continue) hit Nagle + delayed ACK stalls of ~40ms.
 	net.set_option(op.accept.client, .TCP_Nodelay, true)
 
-	c := new(Connection, server.conn_allocator)
+	c := connection_acquire(td, server)
+	if c == nil {
+		net.close(op.accept.client)
+		sync.atomic_sub(&server.conn_count.raw, 1)
+		return
+	}
 	c.state = .New
-	c.server = server
 	c.socket = op.accept.client
 	c.loop.req.client = op.accept.client_endpoint
 
@@ -974,7 +1071,7 @@ on_accept :: proc(op: ^nbio.Operation, server: ^Server) {
 		if c.tls == nil {
 			log.errorf("TLS: could not set up connection %i: %s", c.socket, http.tls_engine.error_string())
 			net.close(c.socket)
-			free(c, server.conn_allocator)
+			connection_destroy(c)
 			sync.atomic_sub(&server.conn_count.raw, 1)
 			return
 		}
@@ -988,16 +1085,7 @@ on_accept :: proc(op: ^nbio.Operation, server: ^Server) {
 
 @(private)
 conn_handle_reqs :: proc(c: ^Connection) {
-	scanner_init(&c.scanner, c, c.server.conn_allocator)
-
-	if err := virtual.arena_init_growing(&c.temp_allocator); err != nil {
-		log.errorf("could not allocate connection arena: %v", err)
-		c.state = .Will_Close
-		connection_close(c)
-		return
-	}
 	context.temp_allocator = virtual.arena_allocator(&c.temp_allocator)
-
 	conn_handle_req(c, context.temp_allocator)
 }
 
@@ -1230,6 +1318,9 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 				l.req.method = .Get
 			}
 
+			if timeout := l.conn.server.opts.handler_timeout; timeout > 0 {
+				l.conn.handler_deadline = time.time_add(nbio.now(), timeout)
+			}
 			l.conn.server.handler.handle(&l.conn.server.handler, &l.req, &l.res)
 		}
 	}
@@ -1273,7 +1364,7 @@ server_sweep_start :: proc(td: ^Server_Thread) {
 @(private)
 sweep_interval :: proc(opts: Server_Opts) -> time.Duration {
 	interval := time.Second
-	for t in ([]time.Duration{opts.idle_timeout, opts.header_timeout, opts.body_read_timeout, opts.write_timeout}) {
+	for t in ([]time.Duration{opts.idle_timeout, opts.header_timeout, opts.body_read_timeout, opts.write_timeout, opts.handler_timeout}) {
 		if t > 0 { interval = min(interval, t / 4) }
 	}
 	return max(interval, 5 * time.Millisecond)
@@ -1297,6 +1388,15 @@ server_sweep_conns :: proc(td: ^Server_Thread) {
 			c.read_expired  = true
 			// Only the read side, so a 408 can still be sent.
 			net.shutdown(sock, .Receive)
+		}
+		if c.state == .Active && c.handler_deadline != {} && time.diff(now, c.handler_deadline) <= 0 {
+			c.handler_deadline = {}
+			if !c.loop.res.sent {
+				log.warnf("handler timed out on connection %i", sock)
+				// Fail any pending I/O and let the normal close path reclaim the connection.
+				net.shutdown(sock, .Both)
+				connection_close(c)
+			}
 		}
 	}
 }
@@ -1346,14 +1446,14 @@ redirect_to_https :: proc(https_port := 443) -> Handler {
 		user_data = rawptr(uintptr(https_port)),
 		handle = proc(h: ^Handler, req: ^Request, res: ^Response) {
 			port := int(uintptr(h.user_data))
-			host, has := http.headers_get(req.headers, "host")
+			host := request_host(req)
 			// The host without its port, an IPv6 literal with its brackets.
-			if has && len(host) > 0 && host[0] == '[' {
-				if end := strings.index_byte(host, ']'); end > 0 { host = host[:end + 1] } else { has = false }
+			if len(host) > 0 && host[0] == '[' {
+				if end := strings.index_byte(host, ']'); end > 0 { host = host[:end + 1] } else { host = "" }
 			} else if colon := strings.last_index_byte(host, ':'); colon >= 0 {
 				host = host[:colon]
 			}
-			if !has || !is_host_name(host) {
+			if !is_host_name(host) {
 				respond(res, http.Status.Bad_Request)
 				return
 			}
@@ -1378,13 +1478,18 @@ redirect_to_https :: proc(https_port := 443) -> Handler {
 	}
 }
 
-// Letters, digits, '-', '.', and an IPv6 literal in brackets.
+// Letters, digits, '-', '.', or an IPv6 literal in brackets.
 @(private)
 is_host_name :: proc(s: string) -> bool {
 	if len(s) == 0 { return false }
+	if s[0] == '[' {
+		if len(s) < 3 || s[len(s) - 1] != ']' { return false }
+		_, ok := net.parse_ip6_address(s[1:len(s) - 1])
+		return ok
+	}
 	for i in 0 ..< len(s) {
 		switch s[i] {
-		case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '-', '.', '[', ']', ':':
+		case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '-', '.':
 		case:
 			return false
 		}

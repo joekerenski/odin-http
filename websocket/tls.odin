@@ -35,6 +35,8 @@ Tls :: struct {
 	// Ciphertext waiting to be written, and the part being written.
 	out:      [dynamic]byte,
 	sending:  [dynamic]byte,
+	// Reusable buffer to coalesce several small plaintext frames into one TLS record/write.
+	scratch:  [dynamic]byte,
 	// An nbio operation is in flight; the connection can't be freed until it completes.
 	reading:  bool,
 	writing:  bool,
@@ -144,6 +146,7 @@ tls_adopt :: proc(c: ^Conn, session: http.TLS_Session) {
 	t.cin = make([]byte, TLS_READ_SIZE, c._allocator)
 	t.out.allocator = c._allocator
 	t.sending.allocator = c._allocator
+	t.scratch.allocator = c._allocator
 	c._tls = t
 }
 
@@ -156,6 +159,7 @@ tls_destroy :: proc(c: ^Conn) {
 	delete(t.cin, c._allocator)
 	delete(t.out)
 	delete(t.sending)
+	delete(t.scratch)
 	free(t, c._allocator)
 	c._tls = nil
 }
@@ -374,6 +378,10 @@ tls_begin_shutdown :: proc(c: ^Conn) -> bool {
 	return true
 }
 
+// Frames up to this total are coalesced into one TLS write instead of one write per frame.
+@(private)
+TLS_COALESCE_LIMIT :: 64 * 1024
+
 @(private)
 tls_send :: proc(c: ^Conn, bufs: [][]byte, timeout: time.Duration, done: Send_Done) {
 	t := c._tls
@@ -384,16 +392,38 @@ tls_send :: proc(c: ^Conn, bufs: [][]byte, timeout: time.Duration, done: Send_Do
 	}
 
 	total := 0
+	non_empty := 0
 	for b in bufs {
 		if len(b) == 0 { continue }
-		// The engine works on memory, so the whole buffer is taken.
-		if http.tls_engine.write(t.session, b) != .Ok {
-			log.debugf("websocket: TLS write failed: %s", http.tls_engine.error_string())
-			t.failed = .Failed
-			done(c, 0, .Failed)
-			return
-		}
 		total += len(b)
+		non_empty += 1
+	}
+
+	failed := false
+	if non_empty > 1 && total <= TLS_COALESCE_LIMIT {
+		// Many small queued frames: one copy into the reusable scratch buffer, then one record.
+		clear(&t.scratch)
+		reserve(&t.scratch, total)
+		for b in bufs {
+			if len(b) > 0 { append(&t.scratch, ..b) }
+		}
+		failed = http.tls_engine.write(t.session, t.scratch[:]) != .Ok
+	} else if total > 0 {
+		// A single frame (or a large batch): write directly, no extra copy.
+		for b in bufs {
+			if len(b) == 0 { continue }
+			// The engine works on memory, so the whole buffer is taken.
+			if http.tls_engine.write(t.session, b) != .Ok {
+				failed = true
+				break
+			}
+		}
+	}
+	if failed {
+		log.debugf("websocket: TLS write failed: %s", http.tls_engine.error_string())
+		t.failed = .Failed
+		done(c, 0, .Failed)
+		return
 	}
 
 	tls_drain(t)

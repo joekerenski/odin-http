@@ -431,6 +431,7 @@ response_send :: proc(r: ^Response, loc := #caller_location) {
 	assert(!r.sent, "response has already been sent", loc)
 	conn := r._conn
 	context.temp_allocator = virtual.arena_allocator(&conn.temp_allocator)
+	conn.handler_deadline = {}
 
 	r.sent = true
 	response_run_before_send_hooks(r)
@@ -671,8 +672,13 @@ response_must_close :: proc(req: ^Request, res: ^Response) -> bool {
 		return true
 	}
 
-	// HTTP 1.0 does not have persistent connections (we don't implement the keep-alive extension).
-	if req.line.version == {1, 0} {
+	// HTTP/1.0 closes by default; it keeps the connection alive only when the client asks with
+	// `Connection: keep-alive`, in which case we answer with the same token.
+	if req.version == {1, 0} {
+		if conn_hdr, has := http.headers_get(req.headers, "connection"); has && http.connection_has_token(conn_hdr, "keep-alive") {
+			http.headers_set_lower(&res.headers, "connection", "keep-alive")
+			return false
+		}
 		http.headers_set_close(&res.headers)
 		return true
 	}

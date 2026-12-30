@@ -3,17 +3,66 @@ package middleware
 import "core:c"
 import "core:mem"
 import "core:strings"
+import "core:sync"
 
 import http ".."
 import server "../server"
 
 import zlib "vendor:zlib"
 
+// Maximum number of reusable deflater streams cached per `Compress_Pool`.
+COMPRESS_POOL_CAPACITY :: 16
+
+@(private="file")
+Compress_Pool_Slot :: struct {
+	stream:      zlib.z_stream,
+	level:       int,
+	initialized: bool,
+	in_use:      bool,
+}
+
+/*
+A fixed-size, mutex-guarded pool of reusable zlib deflaters for `compress`.
+
+Each slot owns a `z_stream` whose internal tables are allocated once by zlib and reused with
+`deflateReset`, avoiding ~256 KiB of allocator churn per compressed response. At most
+`COMPRESS_POOL_CAPACITY` streams are cached; requests beyond that fall back to a one-shot stream.
+The pool must be zero-initialized and `compress_pool_init`ed before use; stop the server before
+calling `compress_pool_destroy`, which releases every cached zlib stream (and is idempotent).
+*/
+Compress_Pool :: struct {
+	mu:          sync.Mutex,
+	slots:       [COMPRESS_POOL_CAPACITY]Compress_Pool_Slot,
+	initialized: bool,
+}
+
+compress_pool_init :: proc(pool: ^Compress_Pool) {
+	if pool == nil { return }
+	if pool.initialized { compress_pool_destroy(pool) }
+	pool^ = {}
+	pool.initialized = true
+}
+
+compress_pool_destroy :: proc(pool: ^Compress_Pool) {
+	if pool == nil { return }
+	sync.guard(&pool.mu)
+	for &slot in pool.slots {
+		if slot.initialized {
+			zlib.deflateEnd(&slot.stream)
+		}
+		slot = {}
+	}
+	pool.initialized = false
+}
+
 Compress_Opts :: struct {
 	// Zlib compression level (1 = fastest, 9 = smallest). Defaults to 1.
 	level:    int,
 	// Responses smaller than this (in bytes) are sent uncompressed. Defaults to 1024.
 	min_size: int,
+	// Optional reusable deflater pool (see `compress_pool_init` / `compress_pool_destroy`). When
+	// set, repeated responses reuse zlib's tables via `deflateReset`; must outlive the server.
+	pool:     ^Compress_Pool,
 }
 
 Default_Compress_Opts :: Compress_Opts{
@@ -52,6 +101,7 @@ compress_before_send :: proc(req: ^server.Request, res: ^server.Response, user_d
 		o := (^Compress_Opts)(user_data)^
 		if o.level >= 1 && o.level <= 9 { opt.level = o.level }
 		if o.min_size > 0               { opt.min_size = o.min_size }
+		opt.pool = o.pool
 	}
 
 	if server.response_is_stream(res) || server.response_has_file(res) { return }
@@ -72,7 +122,7 @@ compress_before_send :: proc(req: ^server.Request, res: ^server.Response, user_d
 	ae, has_ae := http.headers_get(req.headers, "accept-encoding")
 	if !has_ae || !http.accepts_gzip(ae) { return }
 
-	compressed, ok := gzip_encode(body, opt.level, arena)
+	compressed, ok := gzip_encode(body, opt.level, arena, opt.pool)
 	if !ok || len(compressed) >= len(body) { return }
 
 	http.headers_set(&res.headers, "content-encoding", "gzip")
@@ -138,23 +188,92 @@ has_strong_etag :: proc(etag: string) -> bool {
 }
 
 @(private="file")
-gzip_encode :: proc(data: []byte, level: int, allocator: mem.Allocator) -> (out: []byte, ok: bool) {
-	lvl := level if level >= 1 && level <= 9 else 1
-	strm: zlib.z_stream
-	if zlib.deflateInit2(&strm, c.int(lvl), zlib.DEFLATED, 15 + 16, 8, zlib.DEFAULT_STRATEGY) != zlib.OK {
-		return nil, false
+compress_pool_acquire :: proc(pool: ^Compress_Pool, level: int) -> ^Compress_Pool_Slot {
+	if pool == nil || !pool.initialized { return nil }
+	slot: ^Compress_Pool_Slot
+	{
+		sync.guard(&pool.mu)
+		// Prefer a free slot already initialized at this level so `deflateReset` reuses its
+		// tables; otherwise take any free slot and (re)initialize it at the requested level.
+		for &s in pool.slots {
+			if !s.in_use && s.initialized && s.level == level {
+				slot = &s
+				break
+			}
+		}
+		if slot == nil {
+			for &s in pool.slots {
+				if !s.in_use {
+					slot = &s
+					break
+				}
+			}
+		}
+		if slot == nil { return nil }
+		slot.in_use = true
+		if slot.initialized && slot.level == level {
+			if zlib.deflateReset(&slot.stream) != zlib.OK {
+				zlib.deflateEnd(&slot.stream)
+				slot.initialized = false
+			}
+		} else {
+			if slot.initialized {
+				zlib.deflateEnd(&slot.stream)
+				slot.initialized = false
+			}
+			slot.level = level
+			if zlib.deflateInit2(&slot.stream, c.int(level), zlib.DEFLATED, 15 + 16, 8, zlib.DEFAULT_STRATEGY) == zlib.OK {
+				slot.initialized = true
+			}
+		}
+		if !slot.initialized {
+			slot.in_use = false
+			return nil
+		}
 	}
-	defer zlib.deflateEnd(&strm)
+	return slot
+}
 
-	bound := int(zlib.deflateBound(&strm, zlib.uLong(len(data)))) + 18
+@(private="file")
+compress_pool_release :: proc(pool: ^Compress_Pool, slot: ^Compress_Pool_Slot, ok: bool) {
+	if pool == nil || slot == nil { return }
+	sync.guard(&pool.mu)
+	if slot.initialized && !ok {
+		// A failed deflate may leave the stream mid-block; drop it so the next acquire starts clean.
+		zlib.deflateEnd(&slot.stream)
+		slot.initialized = false
+	}
+	slot.in_use = false
+}
+
+@(private="file")
+gzip_deflate :: proc(strm: ^zlib.z_stream, data: []byte, allocator: mem.Allocator) -> (out: []byte, ok: bool) {
+	bound := int(zlib.deflateBound(strm, zlib.uLong(len(data)))) + 18
 	buf := make([]byte, bound, allocator)
 	strm.next_in   = raw_data(data)
 	strm.avail_in  = zlib.uInt(len(data))
 	strm.next_out  = raw_data(buf)
 	strm.avail_out = zlib.uInt(len(buf))
 
-	if zlib.deflate(&strm, zlib.FINISH) != zlib.STREAM_END {
+	if zlib.deflate(strm, zlib.FINISH) != zlib.STREAM_END {
 		return nil, false
 	}
 	return buf[:len(buf) - int(strm.avail_out)], true
+}
+
+@(private="file")
+gzip_encode :: proc(data: []byte, level: int, allocator: mem.Allocator, pool: ^Compress_Pool = nil) -> (out: []byte, ok: bool) {
+	lvl := level if level >= 1 && level <= 9 else 1
+	if slot := compress_pool_acquire(pool, lvl); slot != nil {
+		compressed, deflate_ok := gzip_deflate(&slot.stream, data, allocator)
+		compress_pool_release(pool, slot, deflate_ok)
+		return compressed, deflate_ok
+	}
+
+	strm: zlib.z_stream
+	if zlib.deflateInit2(&strm, c.int(lvl), zlib.DEFLATED, 15 + 16, 8, zlib.DEFAULT_STRATEGY) != zlib.OK {
+		return nil, false
+	}
+	defer zlib.deflateEnd(&strm)
+	return gzip_deflate(&strm, data, allocator)
 }

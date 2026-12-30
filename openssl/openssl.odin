@@ -39,14 +39,19 @@ BIO :: struct {}
 BIO_METHOD :: struct {}
 X509_VERIFY_PARAM :: struct {}
 
-SSL_CTRL_SET_TLSEXT_HOSTNAME   :: 55
-SSL_CTRL_SET_MIN_PROTO_VERSION :: 123
+SSL_CTRL_SET_TLSEXT_SERVERNAME_CB  :: 53
+SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG :: 54
+SSL_CTRL_SET_TLSEXT_HOSTNAME      :: 55
+SSL_CTRL_SET_MIN_PROTO_VERSION    :: 123
 
 TLSEXT_NAMETYPE_host_name :: 0
 
 TLS1_2_VERSION :: 0x0303
 
+CRYPTO_EX_INDEX_SSL_CTX :: 1
+
 SSL_VERIFY_PEER :: 0x01
+SSL_VERIFY_FAIL_IF_NO_PEER_CERT :: 0x02
 
 X509_V_OK :: 0
 
@@ -72,6 +77,11 @@ SSL_TLSEXT_ERR_NOACK :: 3
 OPENSSL_NPN_NEGOTIATED :: 1
 
 ALPN_Select_Proc :: #type proc "c" (ssl: ^SSL, out: ^[^]u8, outlen: ^u8, input: [^]u8, inlen: c.uint, arg: rawptr) -> c.int
+Servername_Callback :: #type proc "c" (ssl: ^SSL, ad: ^c.int, arg: rawptr) -> c.int
+
+CRYPTO_EX_new :: #type proc "c" (parent: rawptr, ptr: rawptr, ad: rawptr, idx: c.int, argl: c.long, argp: rawptr)
+CRYPTO_EX_dup :: #type proc "c" (to: rawptr, from: rawptr, from_d: ^rawptr, idx: c.int, argl: c.long, argp: rawptr) -> c.int
+CRYPTO_EX_free :: #type proc "c" (parent: rawptr, ptr: rawptr, ad: rawptr, idx: c.int, argl: c.long, argp: rawptr)
 
 foreign lib {
 	TLS_client_method :: proc() -> ^SSL_METHOD ---
@@ -92,9 +102,16 @@ foreign lib {
 
 	// Verification.
 	SSL_CTX_ctrl :: proc(ctx: ^SSL_CTX, cmd: c.int, larg: c.long, parg: rawptr) -> c.long ---
+	SSL_CTX_callback_ctrl :: proc(ctx: ^SSL_CTX, cmd: c.int, cb: rawptr) -> c.long ---
+	SSL_CTX_set_ex_data :: proc(ctx: ^SSL_CTX, idx: c.int, data: rawptr) -> c.int ---
+	SSL_CTX_get_ex_data :: proc(ctx: ^SSL_CTX, idx: c.int) -> rawptr ---
+	CRYPTO_get_ex_new_index :: proc(class_index: c.int, argl: c.long, argp: rawptr, new_func: CRYPTO_EX_new, dup_func: CRYPTO_EX_dup, free_func: CRYPTO_EX_free) -> c.int ---
 	SSL_CTX_set_verify :: proc(ctx: ^SSL_CTX, mode: c.int, callback: rawptr) ---
 	SSL_CTX_set_default_verify_paths :: proc(ctx: ^SSL_CTX) -> c.int ---
 	SSL_CTX_load_verify_locations :: proc(ctx: ^SSL_CTX, ca_file: cstring, ca_path: cstring) -> c.int ---
+	SSL_CTX_set_alpn_protos :: proc(ctx: ^SSL_CTX, protos: [^]byte, protos_len: c.uint) -> c.int ---
+	SSL_get_servername :: proc(ssl: ^SSL, type: c.int) -> cstring ---
+	SSL_set_SSL_CTX :: proc(ssl: ^SSL, ctx: ^SSL_CTX) -> ^SSL_CTX ---
 	SSL_set1_host :: proc(ssl: ^SSL, hostname: cstring) -> c.int ---
 	SSL_get_verify_result :: proc(ssl: ^SSL) -> c.long ---
 	SSL_get0_param :: proc(ssl: ^SSL) -> ^X509_VERIFY_PARAM ---
@@ -141,6 +158,15 @@ SSL_CTX_set_min_proto_version :: proc(ctx: ^SSL_CTX, version: c.long) -> c.int {
 // This is a macro in c land.
 SSL_set_tlsext_host_name :: proc(ssl: ^SSL, name: cstring) -> c.int {
 	return c.int(SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, rawptr(name)))
+}
+
+// These are macros in c land.
+SSL_CTX_set_tlsext_servername_callback :: proc(ctx: ^SSL_CTX, cb: rawptr) {
+	SSL_CTX_callback_ctrl(ctx, SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, cb)
+}
+
+SSL_CTX_set_tlsext_servername_arg :: proc(ctx: ^SSL_CTX, arg: rawptr) {
+	SSL_CTX_ctrl(ctx, SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG, 0, arg)
 }
 
 ERR_print_errors :: proc {

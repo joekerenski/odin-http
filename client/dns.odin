@@ -36,8 +36,10 @@ DNS_PENDING :: i32(0)
 DNS_READY :: i32(1)
 @(private="file")
 DNS_TIMED_OUT :: i32(2)
-
 @(private="file")
+DNS_CANCELLED :: i32(3)
+
+@(private)
 DNS_Request :: struct {
 	next:        ^DNS_Request,
 	host:        string,
@@ -82,9 +84,21 @@ dns_noop_cb :: proc(_: ^nbio.Operation) {}
 
 @(private="file")
 dns_posted :: proc(_: ^nbio.Operation, req: ^DNS_Request) {
-	if sync.atomic_load(&req.state) == DNS_TIMED_OUT {
+	state := sync.atomic_load(&req.state)
+	if state == DNS_TIMED_OUT {
 		// The timer already completed the request; discard the late result.
 		dns_release(req)
+		return
+	}
+	if state == DNS_CANCELLED {
+		// The request was cancelled; detach the timer and drop both references without a callback.
+		if timer := req.timer; timer != nil {
+			req.timer = nil
+			timer.cb = dns_noop_cb
+			timer.user_data = {}
+			dns_release(req) // the timer's reference
+		}
+		dns_release(req) // the worker's reference
 		return
 	}
 
@@ -165,13 +179,14 @@ dns_pool_start :: proc() -> bool {
 
 /*
 Starts resolving `host` on the resolver pool. On completion (or timeout) exactly one callback is
-invoked on `loop`'s thread. Returns false if the resolver pool could not be started.
+invoked on `loop`'s thread. Returns the pending request and true, or nil and false if the resolver
+pool could not be started. The request can be cancelled on `loop`'s thread with `dns_cancel`.
 */
 @(private)
-dns_resolve :: proc(host: string, loop: ^nbio.Event_Loop, user_data: rawptr, timeout: time.Duration, cb: DNS_Callback) -> bool {
-	if !dns_pool_start() { return false }
-	req := new(DNS_Request, runtime.heap_allocator())
-	if req == nil { return false }
+dns_resolve :: proc(host: string, loop: ^nbio.Event_Loop, user_data: rawptr, timeout: time.Duration, cb: DNS_Callback) -> (req: ^DNS_Request, ok: bool) {
+	if !dns_pool_start() { return nil, false }
+	req = new(DNS_Request, runtime.heap_allocator())
+	if req == nil { return nil, false }
 	req.host = dns_clone_heap(host)
 	req.loop = loop
 	req.user_data = user_data
@@ -193,5 +208,19 @@ dns_resolve :: proc(host: string, loop: ^nbio.Event_Loop, user_data: rawptr, tim
 	}
 	sync.mutex_unlock(&dns_pool.mu)
 	sync.sema_post(&dns_pool.sema)
-	return true
+	return req, true
+}
+
+/*
+Cancels a pending resolution. Called on the request's loop thread: the callback will not be invoked
+and the request is freed once the worker/timer finish. A late result is discarded.
+*/
+@(private)
+dns_cancel :: proc(req: ^DNS_Request) {
+	if req == nil { return }
+	for {
+		state := sync.atomic_load(&req.state)
+		if state != DNS_PENDING && state != DNS_READY { return }
+		if _, won := sync.atomic_compare_exchange_strong(&req.state, state, DNS_CANCELLED); won { return }
+	}
 }

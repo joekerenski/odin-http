@@ -8,6 +8,7 @@ import "core:mem/virtual"
 import "core:net"
 import "core:nbio"
 import "core:strconv"
+import "core:strings"
 
 import http ".."
 
@@ -66,11 +67,13 @@ Response_Stream :: struct {
 	_on_error:          proc(user_data: rawptr),
 	_on_shutdown:       proc(user_data: rawptr),
 
-	// Chunks queued for the next send, the buffer currently handed to `connection_send`, and a
-	// reusable scratch buffer for SSE formatting. Allocated from `server.conn_allocator`.
+	// Chunks queued for the next send, the buffer currently handed to `connection_send`, a
+	// reusable scratch buffer for SSE formatting, and the formatted trailer lines emitted at the
+	// end of a chunked response. Allocated from `server.conn_allocator`.
 	_out:               [dynamic]byte,
 	_inflight:          [dynamic]byte,
 	_scratch:           [dynamic]byte,
+	_trailers:          [dynamic]byte,
 
 	_chunked:           bool,
 	_is_head:           bool,
@@ -103,6 +106,7 @@ response_stream :: proc(
 	conn := res._conn
 	req  := &conn.loop.req
 	context.temp_allocator = virtual.arena_allocator(&conn.temp_allocator)
+	conn.handler_deadline = {}
 
 	res.sent = true
 	res.status = status
@@ -119,6 +123,7 @@ response_stream :: proc(
 	s._out.allocator      = conn.server.conn_allocator
 	s._inflight.allocator = conn.server.conn_allocator
 	s._scratch.allocator  = conn.server.conn_allocator
+	s._trailers.allocator = conn.server.conn_allocator
 	s._id = res._id
 
 	res._stream = s
@@ -229,9 +234,42 @@ response_stream_write_string :: proc(s: ^Response_Stream, text: string, loc := #
 }
 
 /*
-Ends the stream (writing the final chunk for HTTP/1.1) and finishes the request once all queued
-bytes have been sent. Safe to call after a failure; must be called exactly once per stream, and the
-stream must not be used afterwards.
+Registers a trailer field to send after the final chunk of a chunked response. Returns false when
+the stream isn't chunked/bodyless or has ended, or when the name/value is invalid or the field
+isn't allowed in a trailer (RFC 9110 6.5.1). The name and value are copied.
+*/
+response_stream_set_trailer :: proc(s: ^Response_Stream, name, value: string, loc := #caller_location) -> bool {
+	assert_has_td(loc)
+	if s == nil || s._ended || s._failed || !s._chunked || s._bodyless { return false }
+	if !http.is_token(name) || !http.is_field_value(value) { return false }
+
+	lower: [128]byte
+	lower_name: string
+	if len(name) <= len(lower) {
+		for i in 0 ..< len(name) {
+			ch := name[i]
+			if ch >= 'A' && ch <= 'Z' { ch += 32 }
+			lower[i] = ch
+		}
+		lower_name = string(lower[:len(name)])
+	} else {
+		allocator := s._conn.server.conn_allocator
+		lower_name = strings.to_lower(name, allocator)
+		defer delete(lower_name, allocator)
+	}
+	if !http.header_allowed_trailer(lower_name) { return false }
+
+	append(&s._trailers, ..transmute([]byte)lower_name)
+	append(&s._trailers, ':', ' ')
+	append(&s._trailers, ..transmute([]byte)value)
+	append(&s._trailers, '\r', '\n')
+	return true
+}
+
+/*
+Ends the stream (writing the final chunk and trailers for HTTP/1.1) and finishes the request once
+all queued bytes have been sent. Safe to call after a failure; must be called exactly once per
+stream, and the stream must not be used afterwards.
 */
 response_stream_end :: proc(s: ^Response_Stream, loc := #caller_location) {
 	assert_has_td(loc)
@@ -239,7 +277,11 @@ response_stream_end :: proc(s: ^Response_Stream, loc := #caller_location) {
 	s._ended = true
 
 	if !s._failed && s._chunked && !s._bodyless {
-		append(&s._out, '0', '\r', '\n', '\r', '\n')
+		append(&s._out, '0', '\r', '\n')
+		if len(s._trailers) > 0 {
+			append(&s._out, ..s._trailers[:])
+		}
+		append(&s._out, '\r', '\n')
 	}
 
 	if !s._sending {
@@ -525,6 +567,7 @@ response_stream_finish :: proc(s: ^Response_Stream) {
 	delete(s._out)
 	delete(s._inflight)
 	delete(s._scratch)
+	delete(s._trailers)
 	conn.response_stream = nil
 	if conn.loop.res._stream == s { conn.loop.res._stream = nil }
 	on_response_sent(conn, ok)
