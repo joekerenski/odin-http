@@ -423,7 +423,15 @@ serve_dir :: proc(res: ^server.Response, base, target, request: string, opts := 
 		index_path, _ := filepath.join({resolved.dir, o.index_file}, arena)
 		if dir_has_index(resolved.dir, index_path, target, o.follow_external_symlinks, arena) {
 			if o.redirect_dirs {
-				location := strings.concatenate({req_path, "/", query}, arena)
+				// Collapse leading slashes so `//sub` never becomes a protocol-relative redirect.
+				clean_path := req_path
+				for len(clean_path) > 1 && clean_path[0] == '/' && clean_path[1] == '/' {
+					clean_path = clean_path[1:]
+				}
+				if len(clean_path) == 0 || clean_path[0] != '/' {
+					clean_path = strings.concatenate({"/", clean_path}, arena)
+				}
+				location := strings.concatenate({clean_path, "/", query}, arena)
 				http.headers_set_lower(&res.headers, "location", location)
 				server.respond_status(res, .Moved_Permanently)
 				return

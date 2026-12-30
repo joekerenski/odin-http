@@ -127,6 +127,7 @@ step "multipart"              odin test tests/multipart -vet --strict-style $DEF
 step "websocket codec"        odin test tests/websocket -vet --strict-style $DEFS -out:"$OUT/ws"
 step "client"                 odin test tests/client    -vet --strict-style $DEFS -out:"$OUT/client"
 step "server (live)"          odin test tests/server    -vet --strict-style $DEFS -out:"$OUT/server"
+step "iqa (adversarial)"      odin test tests/iqa       -vet --strict-style $DEFS -out:"$OUT/iqa"
 step "parser fuzz"            odin test tests/fuzz -o:speed -define:FUZZ_ITERATIONS="$FUZZ_ITERATIONS" $DEFS -out:"$OUT/fuzz"
 if [ $ASAN = 1 ]; then
 	step "router (asan)"          odin test tests/router    -sanitize:address -debug $DEFS -out:"$OUT/router-asan"
@@ -136,6 +137,7 @@ if [ $ASAN = 1 ]; then
 	step "websocket codec (asan)" odin test tests/websocket -sanitize:address -debug $DEFS -out:"$OUT/ws-asan"
 	step "client (asan)"          odin test tests/client    -sanitize:address -debug $DEFS -out:"$OUT/client-asan"
 	step "server (live, asan)"    odin test tests/server    -sanitize:address -debug $DEFS -out:"$OUT/server-asan"
+	step "iqa (asan)"             odin test tests/iqa       -sanitize:address -debug $DEFS -out:"$OUT/iqa-asan"
 fi
 if [ "$STRESS" != 0 ]; then
 	# One stress test at a time.

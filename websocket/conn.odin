@@ -608,13 +608,15 @@ process :: proc(c: ^Conn) {
 			return
 		}
 		if len(avail) < total {
-			// Make sure the whole frame fits once it arrives.
+			// Cap eager reservation so a stalled client claiming a huge frame cannot pin
+			// `max_frame_size` upfront before sending payload bytes; recv grows as data arrives.
 			compact(c)
 			if total > max(int) - c._rstart {
 				fail(c, .Message_Too_Big)
 				return
 			}
-			reserve(&c._rbuf, c._rstart + total)
+			want := min(total, BUF_SHRINK_THRESHOLD)
+			reserve(&c._rbuf, c._rstart + want)
 			return
 		}
 

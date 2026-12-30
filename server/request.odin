@@ -100,9 +100,19 @@ request_prepare :: proc(req: ^Request, opts: Server_Opts) -> (reject: http.Statu
 	rline := req.line
 
 	// RFC 9112 3.2: A server MUST respond with a 400 (Bad Request) status code to any
-	// HTTP/1.1 request message that lacks a Host header field.
-	if rline.version == {1, 1} && !http.headers_has(req.headers, "host") {
+	// HTTP/1.1 request message that lacks a Host header field, or carries an invalid Host value,
+	// or disagrees with the authority of an absolute-form target.
+	host, has_host := http.headers_get(req.headers, "host")
+	if rline.version == {1, 1} && !has_host {
 		return .Bad_Request, false
+	}
+	if has_host {
+		if !is_valid_host_header(host) {
+			return .Bad_Request, false
+		}
+		if req.url.scheme != "" && req.url.host != "" && !http.ascii_equal_fold(host, req.url.host) {
+			return .Bad_Request, false
+		}
 	}
 
 	if te, has_te := http.headers_get(req.headers, "transfer-encoding"); has_te {

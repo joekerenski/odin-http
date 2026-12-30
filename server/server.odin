@@ -313,7 +313,7 @@ _server_thread_init :: proc(s: ^Server, ttd: ^Server_Thread) {
 	td.conns = make(map[net.TCP_Socket]^Connection)
 	td.conn_pool.allocator = s.conn_allocator
 
-	if td != &s.threads[0] {
+	if nbio.current_thread_event_loop() == nil {
 		if err := nbio.acquire_thread_event_loop(); err != nil {
 			// Can't serve on this thread, the others carry on.
 			when ODIN_OS == .Linux {
@@ -327,7 +327,7 @@ _server_thread_init :: proc(s: ^Server, ttd: ^Server_Thread) {
 			}
 			delete(td.conns)
 			context.temp_allocator = orig_temp
-			if orig_temp.procedure == runtime.default_temp_allocator_proc {
+			if td != &s.threads[0] && orig_temp.procedure == runtime.default_temp_allocator_proc {
 				runtime.default_temp_allocator_destroy(auto_cast orig_temp.data)
 			}
 			sync.wait_group_done(&s.threads_closed)
@@ -1213,17 +1213,19 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 
 		// RFC 9112 3.2: origin-form ("/path?query") is what clients send to servers; absolute-form
 		// ("http://host/path") must be accepted too; asterisk-form only for OPTIONS; authority-form
-		// only for CONNECT. Anything else, or a fragment, is a bad request.
+		// ("host:port") only for CONNECT. Anything else, or a fragment, is a bad request.
 		target := rline.target.(string)
 		target_ok: bool
+		is_absolute := false
 		switch {
 		case strings.index_byte(target, '#') >= 0: target_ok = false
+		case rline.method == .Connect:             target_ok = is_valid_authority_port(target)
 		case target[0] == '/':                     target_ok = true
 		case target == "*":                        target_ok = rline.method == .Options
-		case rline.method == .Connect:             target_ok = true
 		case:
 			scheme_end := strings.index(target, "://")
 			target_ok = scheme_end > 0 && (http.ascii_equal_fold(target[:scheme_end], "http") || http.ascii_equal_fold(target[:scheme_end], "https"))
+			is_absolute = target_ok
 		}
 		if !target_ok {
 			log.infof("request-target %q invalid for %v", target, rline.method)
@@ -1232,6 +1234,11 @@ conn_handle_req :: proc(c: ^Connection, allocator := context.temp_allocator) {
 		}
 
 		l.req.url = http.url_parse(target)
+		if is_absolute && !is_valid_host_header(l.req.url.host) {
+			log.infof("absolute request-target %q has invalid authority %q", target, l.req.url.host)
+			reject(l, .Bad_Request)
+			return
+		}
 		if len(l.req.url.path) == 0 && target != "*" && rline.method != .Connect {
 			// "http://host" without a path means "/".
 			l.req.url.path = "/"
@@ -1476,6 +1483,51 @@ redirect_to_https :: proc(https_port := 443) -> Handler {
 			respond(res, http.Status.Permanent_Redirect)
 		},
 	}
+}
+
+// Validates a Host header value or URI authority (`host` or `host:port`, no userinfo/path/spaces).
+@(private="package")
+is_valid_host_header :: proc(s: string) -> bool {
+	if len(s) == 0 { return false }
+	host := s
+	port := ""
+	if s[0] == '[' {
+		close := strings.index_byte(s, ']')
+		if close <= 1 { return false }
+		host = s[:close + 1]
+		rest := s[close + 1:]
+		if len(rest) > 0 {
+			if rest[0] != ':' || len(rest) == 1 { return false }
+			port = rest[1:]
+		}
+	} else if colon := strings.index_byte(s, ':'); colon >= 0 {
+		host = s[:colon]
+		port = s[colon + 1:]
+		if len(port) == 0 { return false }
+	}
+	if !is_host_name(host) { return false }
+	if len(port) > 0 {
+		if len(port) > 5 { return false }
+		p := 0
+		for i in 0 ..< len(port) {
+			c := port[i]
+			if c < '0' || c > '9' { return false }
+			p = p * 10 + int(c - '0')
+		}
+		if p <= 0 || p > 65535 { return false }
+	}
+	return true
+}
+
+// Validates RFC 9110 authority-form (`host:port`) required by CONNECT.
+@(private="package")
+is_valid_authority_port :: proc(s: string) -> bool {
+	if !is_valid_host_header(s) { return false }
+	if s[0] == '[' {
+		close := strings.index_byte(s, ']')
+		return close > 1 && close + 2 <= len(s) && s[close + 1] == ':'
+	}
+	return strings.index_byte(s, ':') > 0
 }
 
 // Letters, digits, '-', '.', or an IPv6 literal in brackets.

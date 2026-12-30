@@ -243,24 +243,23 @@ file_source_destroy :: proc(fs: ^File_Source) {
 
 // Initializes the request with sane defaults using the given allocator.
 request_init :: proc(r: ^Request, method := http.Method.Get, allocator := context.allocator) {
+	r^ = {}
 	r.method = method
 	http.headers_init(&r.headers, allocator)
 	r.cookies = make([dynamic]http.Cookie, allocator)
 	bytes.buffer_init_allocator(&r.body, 0, 0, allocator)
-	r.source = {}
-	r._file = nil
 }
 
-// Destroys the request.
+// Destroys the request (idempotent: safe to call twice, or to follow with `request_init`).
 // Header keys and values that the user added will have to be deleted by the user.
 // Same with any strings inside the cookies.
 request_destroy :: proc(r: ^Request) {
+	if r == nil { return }
 	delete(r.headers._kv)
 	delete(r.cookies)
 	bytes.buffer_destroy(&r.body)
 	if r._file != nil { file_source_destroy(r._file) }
-	r._file = nil
-	r.source = {}
+	r^ = {}
 }
 
 // Sets the body to `v` as JSON (and the method to POST if it was GET).

@@ -71,6 +71,8 @@ jar_store :: proc(jar: ^Cookie_Jar, cookie: http.Cookie, url: string) -> bool {
 	if len(cookie.name) == 0 || !http.cookie_valid(cookie) { return false }
 	t, err := parse_url(url, context.temp_allocator)
 	if err != nil { return false }
+	// RFC 6265bis 5.6: ignore Secure cookies received over a non-secure (plain HTTP) origin.
+	if cookie.secure && !t.tls { return false }
 	host := strings.to_lower(t.host, context.temp_allocator)
 
 	domain: string
@@ -80,6 +82,7 @@ jar_store :: proc(jar: ^Cookie_Jar, cookie: http.Cookie, url: string) -> bool {
 		if dd[0] == '.' { dd = dd[1:] }
 		if len(dd) == 0 { return false }
 		dl := strings.to_lower(dd, context.temp_allocator)
+		if !t.is_ip && jar_is_public_suffix(dl) { return false }
 		if !jar_domain_match(host, dl, t.is_ip) { return false }
 		domain = dl
 		host_only = false
@@ -125,6 +128,9 @@ jar_store :: proc(jar: ^Cookie_Jar, cookie: http.Cookie, url: string) -> bool {
 	for i := 0; i < len(jar.cookies); {
 		jc := &jar.cookies[i]
 		if jc.name == cookie.name && jc.domain == domain && jc.path == path {
+			// RFC 6265bis 5.6: an insecure (http://) response must not overwrite or delete an
+			// existing Secure cookie.
+			if jc.secure && !t.tls { return false }
 			if expired {
 				jar_cookie_free(jc^, allocator)
 				ordered_remove(&jar.cookies, i)
@@ -245,6 +251,33 @@ jar_cookie_free :: proc(jc: Jar_Cookie, allocator: mem.Allocator) {
 	delete(jc.value, allocator)
 	delete(jc.domain, allocator)
 	delete(jc.path, allocator)
+}
+
+// Rejects single-label TLDs (e.g. "com", "org") and common multi-label public suffixes so a
+// `Domain=` cookie cannot bleed across unrelated registrable domains.
+@(private="file")
+jar_is_public_suffix :: proc(domain: string) -> bool {
+	if strings.index_byte(domain, '.') < 0 { return true }
+	switch domain {
+	case "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "net.uk",
+	     "com.au", "net.au", "org.au", "edu.au", "gov.au",
+	     "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+	     "co.nz", "net.nz", "org.nz", "govt.nz",
+	     "com.br", "net.br", "org.br", "gov.br",
+	     "com.cn", "net.cn", "org.cn", "gov.cn",
+	     "co.kr", "or.kr", "go.kr", "ne.kr",
+	     "com.mx", "org.mx", "gob.mx",
+	     "co.in", "net.in", "org.in", "gov.in",
+	     "com.tr", "net.tr", "org.tr", "gov.tr",
+	     "com.tw", "org.tw", "gov.tw",
+	     "com.sg", "org.sg", "gov.sg",
+	     "com.hk", "org.hk", "gov.hk",
+	     "co.za", "org.za", "gov.za",
+	     "co.il", "org.il", "gov.il",
+	     "com.ar", "com.pl", "com.ua", "com.es", "com.fr", "com.de":
+		return true
+	}
+	return false
 }
 
 @(private="file")

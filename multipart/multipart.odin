@@ -779,7 +779,16 @@ multipart_decode_ext_value :: proc(s: string, allocator: runtime.Allocator) -> (
 	charset := s[:first]
 	if !http.ascii_equal_fold(charset, "utf-8") && !http.ascii_equal_fold(charset, "utf8") { return }
 	encoded := rest[second + 1:]
-	return http.percent_decode(encoded, allocator)
+	decoded, dec_ok := http.percent_decode(encoded, allocator)
+	if !dec_ok { return "", false }
+	for i in 0 ..< len(decoded) {
+		c := decoded[i]
+		if c < 0x20 || c == 0x7f {
+			delete(decoded, allocator)
+			return "", false
+		}
+	}
+	return decoded, true
 }
 
 // Fills in the name, filename and content type from the headers (RFC 7578 4.2, 4.4).
